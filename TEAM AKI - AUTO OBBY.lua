@@ -1,43 +1,19 @@
 --[[
     ============================================================================
-      TEAM AKI - AUTO OBBY   (v4 - solid fly + bug-fix pass)
+      TEAM AKI - AUTO OBBY   (v5 - Material 3 UI: Matte Black + Aura Red)
       Executors : Delta, Arceus X, Fluxus, Krnl & Universal Luau Executors
 
-      WHAT CHANGED in v4
-        * Flight is SOLID: every move is swept against the map and slides along walls and
-          floors, so you can no longer tunnel through geometry.  Noclip is opt-in
-          (Utils > Fly Noclip) and applies to ALL flying.  Fly-to climbs over obstacles and
-          only ghosts through when it is truly blocked.
-        * Flight velocity is smoothed and always zeroed when flight ends (no more fling).
-        * Free fly: correct camera-relative direction, PC keys (Space = up, Shift/Ctrl = down).
-        * Runner: fixed busy-flag corruption after Stop / rapid taps, cleanup after errors.
-
-      WHAT CHANGED in v3 (vs v2)
-        * ONE fly engine (LinearVelocity) is shared by Free Fly, Fly-to-checkpoint,
-          Fly-to-point and Routes.  No more PlatformStand / Physics-state ragdoll,
-          no more per-frame CFrame spam.
-        * ONE runner is shared by Auto TP, Auto Fly and Routes.
-        * ONE noclip manager that caches the character parts (no GetDescendants
-          every frame).
-        * ONE Heartbeat connection for flight / utilities / FPS stats / UI refresh.
-        * No periodic workspace rescans, no O(n^2) sorting on huge maps, far fewer
-          GUI instances, only ONE global listener for every button / slider.
-
-      MY POINTS (Points tab)  -  every point is fully configurable:
-        MODE   TP or FLY for that point            SPEED  fly speed (blank = global)
-        DELAY  seconds to wait after it (blank = global)
-        ON/OFF skip a point without deleting it    UP/DN  change the route order
-        SET    move the point to where you stand   TP/FLY buttons test it instantly
-        Route Mode AUTO = each point uses its own mode, TP / FLY = force all points.
-        IMPORT turns the detected checkpoints into points so you can edit them.
+      WHAT CHANGED in v5
+        * Brand-new Material 3 interface (matte black surfaces, Aura Red accents, TweenService
+          animations, floating toggle, real loading screen, live FPS / Ping / Speed graph).
+        * Home tab now holds the quick actions: TP Next, Fly Next, Stop, Rescan, Reset, Clear Skips.
+        * Utils tab = the Aim & ESP "Move" tab: Speed Boost (Hybrid / Walk / CFrame), Jump Boost,
+          Infinite Jump, Bunny Hop, Noclip, Fullbright, Unstick Character.
+          (TP Blind and God Mode are intentionally NOT included.)
+        * Free Fly + its options moved to the Home tab ("Flight" card).
+        * Engine (scanner, solid fly, runner, points, performance) is unchanged from v4.
     ============================================================================
 ]]
-
-if not game:IsLoaded() then
-    pcall(function()
-        game.Loaded:Wait()
-    end)
-end
 
 -- ============================================================================
 -- [1] CLEANUP, SERVICES & HELPERS
@@ -152,9 +128,10 @@ local S = {
     FlyGuard = false,       -- Damage Shield: ignore touch damage while flying (OFF by default)
     FlyPad = true,
     SpeedOn = false,
-    WalkSpeed = 32,
+    WalkSpeed = 24,
+    SpeedMethod = "Hybrid", -- Hybrid | WalkSpeed | CFrame
     JumpOn = false,
-    JumpHeight = 30,
+    JumpHeight = 16,
     InfJump = false,
     Bunny = false,
     Noclip = false,
@@ -170,13 +147,14 @@ local S = {
     StatsPosY = 0.012,
     AutoRescan = false,
     RescanDelay = 10,
-    ActiveTab = "Obby",
+    ActiveTab = "Home",
+    GraphMetric = "FPS",
 }
 
 local PERSIST = {
     "Delay", "FlySpeed", "Dwell", "ForceTouch", "RouteMode", "RouteLoop", "FlyGhost", "FlyGuard", "FlyPad",
     "WalkSpeed", "JumpHeight", "PerfPlayers", "PerfTextures", "StatsLocked", "StatsScale", "StatsPosX",
-    "StatsPosY", "AutoRescan", "RescanDelay",
+    "StatsPosY", "AutoRescan", "RescanDelay", "SpeedMethod", "GraphMetric",
 }
 
 -- Point = { Name, Pos = Vector3, Mode = "TP"|"FLY", Speed = number|nil, Delay = number|nil, On = bool }
@@ -618,9 +596,11 @@ local function fullScan()
             consider(inst)
         end
         if i % 3000 == 0 then
+            CP.Progress = i / #desc
             task.wait()
         end
     end
+    CP.Progress = 1
     CP.Dirty = true
 end
 
@@ -1413,141 +1393,7 @@ local function runNext(mode)
     runSingle(mode, nextEntry())
 end
 
--- ============================================================================
--- [8] UTILITIES: SPEED, JUMP, INF JUMP, BUNNY HOP, FULLBRIGHT
--- ============================================================================
-local Util = { OrigWS = nil, OrigJump = nil, LastHop = 0 }
 
-local function jumpValue(hum)
-    if hum.UseJumpPower then
-        return math.sqrt(2 * Workspace.Gravity * S.JumpHeight)
-    end
-    return S.JumpHeight
-end
-
-local function restoreSpeed()
-    local _, _, hum = getChar()
-    if hum and Util.OrigWS then
-        hum.WalkSpeed = Util.OrigWS
-    end
-    Util.OrigWS = nil
-end
-
-local function restoreJump()
-    local _, _, hum = getChar()
-    if hum and Util.OrigJump then
-        if hum.UseJumpPower then
-            hum.JumpPower = Util.OrigJump
-        else
-            hum.JumpHeight = Util.OrigJump
-        end
-    end
-    Util.OrigJump = nil
-end
-
-function Util.step()
-    local _, _, hum = getChar()
-    if not hum then
-        return
-    end
-    if S.SpeedOn then
-        Util.OrigWS = Util.OrigWS or hum.WalkSpeed
-        if hum.WalkSpeed ~= S.WalkSpeed then
-            hum.WalkSpeed = S.WalkSpeed
-        end
-    elseif Util.OrigWS then
-        restoreSpeed()
-    end
-    if S.JumpOn then
-        Util.OrigJump = Util.OrigJump or (hum.UseJumpPower and hum.JumpPower or hum.JumpHeight)
-        local want = jumpValue(hum)
-        if hum.UseJumpPower then
-            if math.abs(hum.JumpPower - want) > 0.05 then
-                hum.JumpPower = want
-            end
-        elseif math.abs(hum.JumpHeight - S.JumpHeight) > 0.05 then
-            hum.JumpHeight = S.JumpHeight
-        end
-    elseif Util.OrigJump then
-        restoreJump()
-    end
-    if S.Bunny and not S.FreeFly and not Runner.Busy then
-        if hum.MoveDirection.Magnitude > 0.1 and hum.FloorMaterial ~= Enum.Material.Air and os.clock() - Util.LastHop > 0.12 then
-            Util.LastHop = os.clock()
-            hum:ChangeState(Enum.HumanoidStateType.Jumping)
-        end
-    end
-end
-
-addConn(UIS.JumpRequest:Connect(function()
-    if not S.InfJump or State.Unloaded or Fly.Active then
-        return
-    end
-    local _, root, hum = getChar()
-    if hum then
-        hum:ChangeState(Enum.HumanoidStateType.Jumping)
-        if S.JumpOn then
-            local v = root.AssemblyLinearVelocity
-            root.AssemblyLinearVelocity = Vector3.new(v.X, math.max(v.Y, jumpValue(hum)), v.Z)
-        end
-    end
-end))
-
-CharHooks[#CharHooks + 1] = function()
-    Util.OrigWS, Util.OrigJump = nil, nil
-end
-
--- Fullbright (restores the exact previous lighting when turned off)
-local FB_ON = {
-    Ambient = Color3.fromRGB(220, 220, 220), OutdoorAmbient = Color3.fromRGB(220, 220, 220),
-    Brightness = 2, ClockTime = 14, GlobalShadows = false, FogEnd = 100000, FogStart = 100000,
-}
-local Fullbright = { Saved = nil, Conn = nil }
-
-local function fbApply()
-    for k, v in pairs(FB_ON) do
-        pcall(function()
-            if Lighting[k] ~= v then
-                Lighting[k] = v
-            end
-        end)
-    end
-end
-
-function Fullbright.set(on)
-    S.Fullbright = on
-    if on then
-        if not Fullbright.Saved then
-            Fullbright.Saved = {}
-            for k in pairs(FB_ON) do
-                Fullbright.Saved[k] = Lighting[k]
-            end
-        end
-        fbApply()
-        if not Fullbright.Conn then
-            Fullbright.Conn = Lighting.Changed:Connect(function(prop)
-                if S.Fullbright and not State.Unloaded and FB_ON[prop] ~= nil then
-                    fbApply()
-                end
-            end)
-        end
-    else
-        if Fullbright.Conn then
-            pcall(function()
-                Fullbright.Conn:Disconnect()
-            end)
-            Fullbright.Conn = nil
-        end
-        if Fullbright.Saved then
-            for k, v in pairs(Fullbright.Saved) do
-                pcall(function()
-                    Lighting[k] = v
-                end)
-            end
-        end
-        Fullbright.Saved = nil
-    end
-end
 
 -- ============================================================================
 -- [9] PERFORMANCE: MAX FPS MODE, HIDE PLAYERS, FPS UNLOCK, FPS/PING STATS
@@ -1814,19 +1660,608 @@ end
 
 local Stat = { fps = 60, ping = 0, acc = 0, frames = 0 }
 
--- ============================================================================
--- [10] UI TOOLKIT  (few instances: no gradient strokes, ONE global tap/slider listener)
--- ============================================================================
-local P = {
-    Base = Color3.fromRGB(12, 16, 26), Card = Color3.fromRGB(22, 30, 48), Soft = Color3.fromRGB(38, 50, 78),
-    Edge = Color3.fromRGB(165, 212, 255), Accent = Color3.fromRGB(88, 164, 255), Glow = Color3.fromRGB(56, 232, 198),
-    Text = Color3.fromRGB(246, 249, 255), Sub = Color3.fromRGB(184, 196, 222), Off = Color3.fromRGB(52, 66, 94),
-    Danger = Color3.fromRGB(244, 63, 94), Amber = Color3.fromRGB(251, 146, 60),
-}
-local FM, FB, FR, FC = Enum.Font.GothamMedium, Enum.Font.GothamBold, Enum.Font.Gotham, Enum.Font.Code
-local PANEL_NAME = "TEAM AKI - AUTO OBBY"
 
-local function mk(class, props, parent)
+-- ============================================================================
+-- [8] UTILITIES  (ported from TEAM AKI - AIM & ESP "Move" tab)
+--     Speed Boost (Hybrid / Walk / CFrame), Jump Boost, Infinite Jump, Bunny Hop,
+--     Noclip, Fullbright, Unstick Character.
+--     NOT ported (by request): TP Blind, God Mode (and its Touch Shield).
+--     Noclip runs through the shared ref-counted Noclip manager ([5]) so it can
+--     never fight with flight; movement tweaks pause themselves while flying / running.
+-- ============================================================================
+local function isFiniteNumber(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function isFiniteVector3(v)
+    return typeof(v) == "Vector3" and isFiniteNumber(v.X) and isFiniteNumber(v.Y) and isFiniteNumber(v.Z)
+end
+
+local Util = {
+    OrigWalkSpeed = nil, OrigJump = nil,
+    WalkSpeedClamped = false, ClampStrikes = 0, LastWrittenWS = nil, LastSpeedWrite = 0,
+    BHopMomentum = 0, LastJumpTime = 0, LastJumpBoost = 0, LastGrounded = 0, LastAutoHop = 0,
+    JumpHeld = false, JumpTouch = nil, HookedBtn = nil, TouchConns = {}, LastHookCheck = 0,
+}
+
+local function moveRefs()
+    local model, root, hum = getChar()
+    if not model then
+        return nil, nil, nil
+    end
+    return model, hum, root
+end
+
+local function humState(hum)
+    local ok, st = pcall(hum.GetState, hum)
+    return ok and st or nil
+end
+
+local function keyDown(code)
+    local ok, down = pcall(UIS.IsKeyDown, UIS, code)
+    return ok and down == true
+end
+
+local function isAirborneState(hum, st)
+    return hum.FloorMaterial == Enum.Material.Air
+        or st == Enum.HumanoidStateType.Freefall
+        or st == Enum.HumanoidStateType.Jumping
+        or st == Enum.HumanoidStateType.FallingDown
+end
+
+-- ---------------------------------------------------------------- Fullbright --
+local Fullbright = { Saved = nil, Conn = nil, Applying = false }
+
+local function fbValues()
+    if Fullbright.Applying then
+        return
+    end
+    Fullbright.Applying = true
+    pcall(function()
+        Lighting.Ambient = Color3.fromRGB(220, 220, 220)
+        Lighting.OutdoorAmbient = Color3.fromRGB(220, 220, 220)
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 14
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 100000
+        Lighting.FogStart = 100000
+        pcall(function()
+            Lighting.ExposureCompensation = 0
+        end)
+    end)
+    Fullbright.Applying = false
+end
+
+function Fullbright.set(on)
+    on = on == true
+    S.Fullbright = on
+    if on then
+        if not Fullbright.Saved then
+            local sv = {}
+            pcall(function()
+                sv.Ambient, sv.OutdoorAmbient = Lighting.Ambient, Lighting.OutdoorAmbient
+                sv.Brightness, sv.ClockTime, sv.FogStart = Lighting.Brightness, Lighting.ClockTime, Lighting.FogStart
+                -- Max FPS mode already changed these two: keep the REAL originals it saved
+                sv.FogEnd = (Perf.Saved and Perf.Saved.FogEnd ~= nil) and Perf.Saved.FogEnd or Lighting.FogEnd
+                sv.GlobalShadows = (Perf.Saved and Perf.Saved.GlobalShadows ~= nil) and Perf.Saved.GlobalShadows or Lighting.GlobalShadows
+                pcall(function()
+                    sv.Exposure = Lighting.ExposureCompensation
+                end)
+            end)
+            Fullbright.Saved = sv
+        end
+        fbValues()
+        if not Fullbright.Conn then
+            Fullbright.Conn = Lighting.Changed:Connect(function(prop)
+                if S.Fullbright and not State.Unloaded and not Fullbright.Applying then
+                    if prop == "Ambient" or prop == "OutdoorAmbient" or prop == "Brightness" or prop == "ClockTime"
+                        or prop == "GlobalShadows" or prop == "FogEnd" or prop == "FogStart" then
+                        fbValues()
+                    end
+                end
+            end)
+        end
+    else
+        if Fullbright.Conn then
+            pcall(function()
+                Fullbright.Conn:Disconnect()
+            end)
+            Fullbright.Conn = nil
+        end
+        local sv = Fullbright.Saved
+        Fullbright.Saved = nil
+        if sv then
+            Fullbright.Applying = true
+            pcall(function()
+                if sv.Ambient ~= nil then Lighting.Ambient = sv.Ambient end
+                if sv.OutdoorAmbient ~= nil then Lighting.OutdoorAmbient = sv.OutdoorAmbient end
+                if sv.Brightness ~= nil then Lighting.Brightness = sv.Brightness end
+                if sv.ClockTime ~= nil then Lighting.ClockTime = sv.ClockTime end
+                if sv.FogStart ~= nil then Lighting.FogStart = sv.FogStart end
+                if not S.Perf then
+                    if sv.FogEnd ~= nil then Lighting.FogEnd = sv.FogEnd end
+                    if sv.GlobalShadows ~= nil then Lighting.GlobalShadows = sv.GlobalShadows end
+                elseif Perf.Saved then -- Max FPS is on: hand the originals to it so turning it off restores them
+                    if sv.FogEnd ~= nil then Perf.Saved.FogEnd = sv.FogEnd end
+                    if sv.GlobalShadows ~= nil then Perf.Saved.GlobalShadows = sv.GlobalShadows end
+                end
+                pcall(function()
+                    if sv.Exposure ~= nil then Lighting.ExposureCompensation = sv.Exposure end
+                end)
+            end)
+            Fullbright.Applying = false
+        end
+    end
+end
+
+-- -------------------------------------------------------------------- Noclip --
+function Util.applyNoclip(on)
+    S.Noclip = on == true
+    Noclip.set("util", S.Noclip, true, false)
+end
+
+-- ----------------------------------------------------------------- Jump / speed
+function Util.syncJumpProps(hum)
+    if not hum or not hum.Parent then
+        return
+    end
+    if Util.OrigJump == nil then
+        local sv = {}
+        pcall(function()
+            sv.UseJumpPower, sv.JumpPower, sv.JumpHeight = hum.UseJumpPower, hum.JumpPower, hum.JumpHeight
+        end)
+        Util.OrigJump = sv
+    end
+    local targetH = math.clamp(tonumber(S.JumpHeight) or 16, 7, 120)
+    local g = math.max(Workspace.Gravity, 1)
+    local targetPower = math.sqrt(2 * g * targetH)
+    pcall(function()
+        if hum.UseJumpPower == false then
+            if math.abs(hum.JumpHeight - targetH) > 0.1 then
+                hum.JumpHeight = targetH
+            end
+        elseif math.abs(hum.JumpPower - targetPower) > 0.25 then
+            hum.JumpPower = targetPower
+        end
+    end)
+end
+
+function Util.applyJump(on)
+    S.JumpOn = on == true
+    local _, hum = moveRefs()
+    if not on then
+        local orig = Util.OrigJump
+        Util.OrigJump = nil
+        if hum and hum.Parent and orig then
+            pcall(function()
+                if orig.UseJumpPower ~= nil then hum.UseJumpPower = orig.UseJumpPower end
+                if orig.JumpPower ~= nil then hum.JumpPower = orig.JumpPower end
+                if orig.JumpHeight ~= nil then hum.JumpHeight = orig.JumpHeight end
+            end)
+        end
+    elseif hum and hum.Parent then
+        Util.syncJumpProps(hum)
+    end
+end
+
+function Util.applyBunny(on)
+    S.Bunny = on == true
+    if not on then
+        Util.BHopMomentum = 0
+    end
+end
+
+function Util.applySpeed(on)
+    S.SpeedOn = on == true
+    Util.WalkSpeedClamped, Util.ClampStrikes, Util.LastWrittenWS = false, 0, nil
+    if not on then
+        local orig = Util.OrigWalkSpeed
+        Util.OrigWalkSpeed = nil
+        local _, hum = moveRefs()
+        if hum and hum.Parent and orig ~= nil then
+            pcall(function()
+                hum.WalkSpeed = orig
+            end)
+        end
+    end
+end
+
+function Util.jumpVelocity(hum)
+    local g = math.max(Workspace.Gravity, 1)
+    if S.JumpOn then
+        return math.sqrt(2 * g * math.clamp(tonumber(S.JumpHeight) or 16, 7, 120))
+    end
+    if hum and hum.Parent then
+        local okH, useJP, jp, jh = pcall(function()
+            return hum.UseJumpPower, hum.JumpPower, hum.JumpHeight
+        end)
+        if okH then
+            if useJP == false and isFiniteNumber(jh) and jh > 0.5 then
+                return math.sqrt(2 * g * math.clamp(jh, 1, 200))
+            elseif isFiniteNumber(jp) and jp > 1 then
+                return math.clamp(jp, 10, 400)
+            end
+        end
+    end
+    local o = Util.OrigJump
+    if o then
+        if o.UseJumpPower == false and isFiniteNumber(o.JumpHeight) and o.JumpHeight > 0.5 then
+            return math.sqrt(2 * g * math.clamp(o.JumpHeight, 1, 200))
+        elseif isFiniteNumber(o.JumpPower) and o.JumpPower > 1 then
+            return math.clamp(o.JumpPower, 10, 400)
+        end
+    end
+    return 50
+end
+
+function Util.performJump(source)
+    if State.Unloaded then
+        return false
+    end
+    local _, hum, root = moveRefs()
+    if not hum or not root then
+        return false
+    end
+    local st = humState(hum)
+    if st == Enum.HumanoidStateType.Dead then
+        return false
+    end
+    local curVel = Vector3.zero
+    pcall(function()
+        curVel = root.AssemblyLinearVelocity
+    end)
+    local launchX = isFiniteVector3(curVel) and curVel.X or 0
+    local launchZ = isFiniteVector3(curVel) and curVel.Z or 0
+    local curY = isFiniteVector3(curVel) and curVel.Y or 0
+    local targetVelY = math.max(Util.jumpVelocity(hum), 24)
+    local airborne = isAirborneState(hum, st)
+
+    local function setVel(x, y, z)
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.new(x, y, z)
+        end)
+    end
+
+    if source == "BunnyHop" then
+        local md = hum.MoveDirection
+        local flat = Vector3.new(md.X, 0, md.Z)
+        if flat.Magnitude > 0.05 then
+            local dir = flat.Unit
+            local baseSpd = S.SpeedOn and math.clamp(tonumber(S.WalkSpeed) or 24, 16, 150) or (Util.OrigWalkSpeed or 16)
+            Util.BHopMomentum = math.min(Util.BHopMomentum + 3.6, 18)
+            local hopHoriz = baseSpd + (S.SpeedOn and (Util.BHopMomentum * 0.6) or Util.BHopMomentum)
+            launchX, launchZ = dir.X * hopHoriz, dir.Z * hopHoriz
+        end
+        if curY < 0 then
+            setVel(launchX, 0, launchZ)
+        end
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end)
+        setVel(launchX, targetVelY, launchZ)
+    elseif airborne then
+        -- mid-air jump: cancel the fall first, then apply the upward impulse directly
+        if curY < 0 then
+            setVel(launchX, 0, launchZ)
+        end
+        if st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.PlatformStanding or st == Enum.HumanoidStateType.Ragdoll then
+            pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Freefall)
+        end
+        setVel(launchX, math.max(curY, targetVelY), launchZ)
+    else
+        if curY < 0 then
+            setVel(launchX, 0, launchZ)
+        end
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end)
+        setVel(launchX, targetVelY, launchZ)
+    end
+    Util.LastJumpTime = os.clock()
+    Util.LastJumpBoost = Util.LastJumpTime
+    return true
+end
+
+function Util.triggerAirJump()
+    if State.Unloaded or not S.InfJump or Fly.Active then
+        return false
+    end
+    local now = os.clock()
+    if now - Util.LastJumpTime < 0.10 then
+        return false
+    end
+    local _, hum, root = moveRefs()
+    if not hum or not root then
+        return false
+    end
+    local st = humState(hum)
+    if st == Enum.HumanoidStateType.Dead then
+        return false
+    end
+    if not isAirborneState(hum, st) then
+        -- first jump from the ground: let Roblox do the takeoff, only rescue a locked jump
+        pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Jumping, true)
+        local okJ, useJP, jp, jh = pcall(function()
+            return hum.UseJumpPower, hum.JumpPower, hum.JumpHeight
+        end)
+        local locked = okJ and ((useJP == false and (jh or 0) <= 0.5) or (useJP ~= false and (jp or 0) <= 1))
+        if locked then
+            return Util.performJump("InfiniteJump")
+        end
+        Util.LastJumpTime = now
+        return false
+    end
+    return Util.performJump("InfiniteJump")
+end
+
+function Util.hookTouchJump()
+    if not UIS.TouchEnabled then
+        return
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local touchGui = pg and pg:FindFirstChild("TouchGui")
+    local frame = touchGui and touchGui:FindFirstChild("TouchControlFrame")
+    local btn = frame and frame:FindFirstChild("JumpButton")
+    if not (btn and btn:IsA("GuiObject")) or Util.HookedBtn == btn then
+        return
+    end
+    for _, c in ipairs(Util.TouchConns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    Util.TouchConns = {}
+    Util.HookedBtn = btn
+    local tc = Util.TouchConns
+    tc[#tc + 1] = btn.InputBegan:Connect(function(input)
+        if State.Unloaded then
+            return
+        end
+        if input.UserInputState == Enum.UserInputState.Begin
+            and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+            Util.JumpHeld, Util.JumpTouch = true, input
+            if S.InfJump then
+                Util.triggerAirJump(true)
+            end
+        end
+    end)
+    tc[#tc + 1] = btn.InputEnded:Connect(function(input)
+        if input == Util.JumpTouch or input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            Util.JumpHeld, Util.JumpTouch = false, nil
+        end
+    end)
+    tc[#tc + 1] = UIS.TouchEnded:Connect(function(input)
+        if Util.JumpTouch and input == Util.JumpTouch then
+            Util.JumpHeld, Util.JumpTouch = false, nil
+        end
+    end)
+end
+
+function Util.anyActive()
+    return S.SpeedOn or S.JumpOn or S.Bunny or S.InfJump
+end
+
+function Util.step(dt)
+    if State.Unloaded then
+        return
+    end
+    if not Util.anyActive() then
+        Util.BHopMomentum = 0
+        return
+    end
+    local now = os.clock()
+    if now - Util.LastHookCheck > 1 then
+        Util.LastHookCheck = now
+        Util.hookTouchJump()
+    end
+    local _, hum, root = moveRefs()
+    if not hum or not root then
+        return
+    end
+    local st = humState(hum)
+    if st == Enum.HumanoidStateType.Dead then
+        return
+    end
+    local flightBusy = Fly.Active or Runner.Busy -- never fight the flight engine / the auto runner
+
+    local curVel = root.AssemblyLinearVelocity
+    local onGround = hum.FloorMaterial ~= Enum.Material.Air and st ~= Enum.HumanoidStateType.Freefall and st ~= Enum.HumanoidStateType.Jumping
+    if onGround then
+        Util.LastGrounded = now
+    end
+
+    -- 1. Jump Boost: keep jump properties synced, rescue a takeoff that the game capped
+    if S.JumpOn then
+        Util.syncJumpProps(hum)
+        local targetVelY = Util.jumpVelocity(hum)
+        local nearTakeoff = now - Util.LastGrounded <= 0.05
+        if not Fly.Active and st == Enum.HumanoidStateType.Jumping and nearTakeoff and isFiniteVector3(curVel)
+            and curVel.Y > 2 and curVel.Y < targetVelY * 0.65 and now - Util.LastJumpBoost >= 0.25 then
+            Util.LastJumpBoost = now
+            root.AssemblyLinearVelocity = Vector3.new(curVel.X, targetVelY, curVel.Z)
+            curVel = Vector3.new(curVel.X, targetVelY, curVel.Z)
+        end
+    end
+
+    -- 2. Infinite Jump: holding jump while falling keeps climbing
+    local airborne = isAirborneState(hum, st)
+    if S.InfJump and airborne and not Fly.Active then
+        local held = Util.JumpHeld or keyDown(Enum.KeyCode.Space) or hum.Jump
+        if held and isFiniteVector3(curVel) and curVel.Y < -2 and now - Util.LastJumpTime >= 0.24 then
+            Util.performJump("InfiniteJump")
+            curVel = root.AssemblyLinearVelocity
+        end
+    end
+
+    -- 3. Speed Boost + Bunny Hop (strict X/Z separation from the Y jump physics)
+    if Util.OrigWalkSpeed == nil then
+        local cur = hum.WalkSpeed
+        Util.OrigWalkSpeed = (isFiniteNumber(cur) and cur > 0) and cur or 16
+    end
+    local moveDir = hum.MoveDirection
+    local flatDir = isFiniteVector3(moveDir) and Vector3.new(moveDir.X, 0, moveDir.Z) or Vector3.zero
+    local moving = flatDir.Magnitude > 0.05
+
+    if S.Bunny and not flightBusy then
+        local grounded = onGround and isFiniteVector3(curVel) and curVel.Y <= 4.5 and curVel.Y >= -14
+        local wantsJump = moving or hum.Jump or Util.JumpHeld or keyDown(Enum.KeyCode.Space)
+        if wantsJump and grounded and now - Util.LastAutoHop >= 0.11 then
+            Util.LastAutoHop = now
+            Util.performJump("BunnyHop")
+            curVel = root.AssemblyLinearVelocity
+            airborne = true
+        end
+        if not moving then
+            Util.BHopMomentum = math.max(Util.BHopMomentum - (dt or 0.016) * 28, 0)
+        end
+    else
+        Util.BHopMomentum = 0
+    end
+
+    if S.SpeedOn or (S.Bunny and not flightBusy) then
+        local base = Util.OrigWalkSpeed or 16
+        local configured = S.SpeedOn and math.clamp(tonumber(S.WalkSpeed) or 24, 16, 150) or base
+        local bonus = (S.Bunny and moving and not flightBusy) and (S.SpeedOn and Util.BHopMomentum * 0.6 or Util.BHopMomentum) or 0
+        local desired = configured + bonus
+        local method = S.SpeedMethod
+        local useWS = method == "WalkSpeed" or (method == "Hybrid" and not Util.WalkSpeedClamped)
+
+        if useWS then
+            if method == "Hybrid" and Util.LastWrittenWS ~= nil
+                and math.abs(Util.LastWrittenWS - desired) < 0.25
+                and now - Util.LastSpeedWrite > 0.05 and now - Util.LastSpeedWrite < 0.35
+                and hum.WalkSpeed < desired - 1.5 then
+                -- the game keeps resetting WalkSpeed: after 5 strikes fall back to CFrame stepping
+                Util.ClampStrikes = Util.ClampStrikes + 1
+                if Util.ClampStrikes >= 5 then
+                    Util.WalkSpeedClamped = true
+                    useWS = false
+                end
+            elseif math.abs(hum.WalkSpeed - desired) > 0.15 then
+                Util.ClampStrikes = 0
+                hum.WalkSpeed = desired
+                Util.LastWrittenWS = desired
+                Util.LastSpeedWrite = now
+            else
+                Util.ClampStrikes = 0
+            end
+        end
+
+        if moving and not flightBusy then
+            local dirUnit = flatDir.Unit
+            local extra = desired - math.max(hum.WalkSpeed, 0)
+            if not useWS and extra > 0.25 then
+                local step = extra * math.clamp(dt or (1 / 60), 0.001, 0.05)
+                root.CFrame = root.CFrame + Vector3.new(dirUnit.X * step, 0, dirUnit.Z * step)
+            end
+            if S.Bunny and airborne then
+                local live = root.AssemblyLinearVelocity
+                if isFiniteVector3(live) then
+                    local blended = Vector3.new(live.X, 0, live.Z):Lerp(dirUnit * desired, 0.32)
+                    root.AssemblyLinearVelocity = Vector3.new(blended.X, live.Y, blended.Z)
+                end
+            end
+        end
+    end
+end
+
+-- Unstick Character: restore movement states, respawn a character stuck in the Dead state
+function Util.unstick()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        return false
+    end
+    for _, st in ipairs({ Enum.HumanoidStateType.FallingDown, Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.GettingUp }) do
+        pcall(hum.SetStateEnabled, hum, st, true)
+    end
+    if hum.Health > 0 and humState(hum) == Enum.HumanoidStateType.Dead then
+        pcall(function()
+            hum.Health = 0
+        end)
+        pcall(function()
+            char:BreakJoints()
+        end)
+        return true
+    end
+    pcall(function()
+        hum.PlatformStand = false
+        hum.Sit = false
+        hum.AutoRotate = true
+    end)
+    if hum.Health > 0 then
+        pcall(hum.ChangeState, hum, Enum.HumanoidStateType.GettingUp)
+    end
+    return true
+end
+
+function Util.restoreAll()
+    Util.applySpeed(false)
+    Util.applyJump(false)
+    Util.BHopMomentum = 0
+    for _, c in ipairs(Util.TouchConns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    Util.TouchConns, Util.HookedBtn = {}, nil
+    Noclip.set("util", false)
+    if S.Fullbright then
+        Fullbright.set(false)
+    end
+end
+
+addConn(UIS.JumpRequest:Connect(function()
+    if S.InfJump and not State.Unloaded then
+        Util.triggerAirJump(true)
+    end
+end))
+
+addConn(UIS.InputBegan:Connect(function(input, processed)
+    if State.Unloaded or processed or not S.InfJump then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.Space or input.KeyCode == Enum.KeyCode.ButtonA then
+        Util.triggerAirJump(false)
+    end
+end))
+
+-- a new character starts from a clean slate; the per-frame step re-applies every active tweak
+CharHooks[#CharHooks + 1] = function()
+    Util.OrigWalkSpeed, Util.OrigJump = nil, nil
+    Util.WalkSpeedClamped, Util.ClampStrikes, Util.LastWrittenWS = false, 0, nil
+    Util.BHopMomentum, Util.JumpHeld, Util.JumpTouch = 0, false, nil
+    Util.LastHookCheck = 0
+end
+
+
+
+-- ============================================================================
+-- [10] THEME & COMPONENT TOOLKIT  (Material 3 - Matte Black surfaces, Aura Red accent)
+--      tokens (T), shapes (R), fonts (F), tween manager (Anim), buttons / switches /
+--      sliders / segmented controls / inputs / cards (Kit)
+-- ============================================================================
+local function hex(h)
+    return Color3.fromRGB(tonumber(string.sub(h, 2, 3), 16), tonumber(string.sub(h, 4, 5), 16), tonumber(string.sub(h, 6, 7), 16))
+end
+
+local T = {
+    Canvas = hex("#09090B"), Surface1 = hex("#111115"), Surface2 = hex("#16161C"),
+    Outline = hex("#24242D"), OutlineHi = hex("#3A3A46"),
+    Control = hex("#1C1C24"), ControlHover = hex("#252530"),
+    Primary = hex("#FF2E4C"), PrimaryHover = hex("#FF4D67"), PrimaryPressed = hex("#C81E37"),
+    Container = hex("#2B1117"), ContainerHover = hex("#3A1620"), ContainerPressed = hex("#4A1B27"),
+    Text = hex("#F4F4F6"), Muted = hex("#9E9EA8"), Highlight = hex("#FF4D67"), OnPrimary = hex("#FFFFFF"),
+}
+local R = { XL = 20, LG = 16, MD = 12, SM = 10, FULL = 999 }
+local F = { Reg = Enum.Font.Gotham, Med = Enum.Font.GothamMedium, Bold = Enum.Font.GothamBold, Mono = Enum.Font.Code }
+local PANEL_NAME = "TEAM AKI - AUTO OBBY"
+local PW, PH = 404, 580 -- panel size in design pixels (UIScale makes it fit any screen)
+local XL, XR = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right
+
+local function new(class, props, parent)
     local o = Instance.new(class)
     for k, v in pairs(props) do
         o[k] = v
@@ -1836,63 +2271,109 @@ local function mk(class, props, parent)
 end
 
 local function corner(o, r)
-    return mk("UICorner", { CornerRadius = (r == -1) and UDim.new(1, 0) or UDim.new(0, r) }, o)
+    return new("UICorner", { CornerRadius = UDim.new(0, r) }, o)
 end
 
-local function stroke(o, th, tr, col)
-    return mk("UIStroke", { Thickness = th, Transparency = tr, Color = col or P.Edge, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+local function stroke(o, color, thickness, transparency)
+    return new("UIStroke", {
+        Color = color, Thickness = thickness or 1, Transparency = transparency or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, o)
 end
 
-local function label(parent, text, size, font, color)
-    return mk("TextLabel", {
-        BackgroundTransparency = 1, Text = text, TextSize = size or 12, Font = font or FM, TextColor3 = color or P.Text,
-        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(1, 0, 0, 16),
+local function pad(o, l, t, r, b)
+    return new("UIPadding", {
+        PaddingLeft = UDim.new(0, l or 0), PaddingTop = UDim.new(0, t or 0),
+        PaddingRight = UDim.new(0, r or 0), PaddingBottom = UDim.new(0, b or 0),
+    }, o)
+end
+
+local function text(parent, str, size, color, font, align)
+    return new("TextLabel", {
+        BackgroundTransparency = 1, Text = str, TextSize = size or 13, TextColor3 = color or T.Text, Font = font or F.Med,
+        TextXAlignment = align or XL, TextYAlignment = Enum.TextYAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd,
+        Size = UDim2.new(1, 0, 0, (size or 13) + 4), BorderSizePixel = 0,
     }, parent)
 end
 
-local function pill(parent, text, w, h, accent)
-    local b = mk("TextButton", {
-        Size = UDim2.fromOffset(w, h), BackgroundColor3 = accent or P.Soft, BackgroundTransparency = 0.35, Font = FB,
-        Text = text, TextSize = 10.5, TextColor3 = P.Text, AutoButtonColor = false, BorderSizePixel = 0,
-    }, parent)
-    corner(b, 8)
-    return b
+local function nextOrder(parent)
+    local n = (parent:GetAttribute("_o") or 0) + 1
+    parent:SetAttribute("_o", n)
+    return n
 end
 
-local function card(parent, h, order)
-    local f = mk("Frame", { LayoutOrder = order, Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = P.Card, BackgroundTransparency = 0.5, BorderSizePixel = 0 }, parent)
-    corner(f, 10)
-    mk("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, f)
-    return f
+-- ---- tween manager: one live tween per (instance, key); everything cancelled on unload ----
+local Anim = { Live = setmetatable({}, { __mode = "k" }) }
+
+function Anim.cancel(inst, key)
+    local map = Anim.Live[inst]
+    local tw = map and map[key or "main"]
+    if tw then
+        pcall(function()
+            tw:Cancel()
+        end)
+        map[key or "main"] = nil
+    end
 end
 
-local function textbox(parent, placeholder)
-    local b = mk("TextBox", {
-        BackgroundColor3 = P.Base, BackgroundTransparency = 0.35, BorderSizePixel = 0, Font = FR, PlaceholderText = placeholder,
-        PlaceholderColor3 = P.Sub, Text = "", TextSize = 11.5, TextColor3 = P.Text, ClearTextOnFocus = false,
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, parent)
-    corner(b, 8)
-    mk("UIPadding", { PaddingLeft = UDim.new(0, 8) }, b)
-    return b
+-- dur <= 0 (or nil instance parent) assigns instantly
+function Anim.to(inst, goal, dur, style, dir, key)
+    if not inst then
+        return nil
+    end
+    key = key or "main"
+    Anim.cancel(inst, key)
+    if not dur or dur <= 0 or not inst.Parent then
+        for k, v in pairs(goal) do
+            pcall(function()
+                inst[k] = v
+            end)
+        end
+        return nil
+    end
+    local ok, tw = pcall(function()
+        return TweenService:Create(inst, TweenInfo.new(dur, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), goal)
+    end)
+    if not ok then
+        return nil
+    end
+    local map = Anim.Live[inst]
+    if not map then
+        map = {}
+        Anim.Live[inst] = map
+    end
+    map[key] = tw
+    tw:Play()
+    return tw
 end
 
-local function isActive(st)
-    return st == Enum.UserInputState.Begin or st == Enum.UserInputState.Change
+function Anim.cancelAll()
+    for _, map in pairs(Anim.Live) do
+        for _, tw in pairs(map) do
+            pcall(function()
+                tw:Cancel()
+            end)
+        end
+    end
+    Anim.Live = setmetatable({}, { __mode = "k" })
 end
 
+-- ---- input helpers -------------------------------------------------------------------
 local function isPointer(input)
     return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
 end
 
-local function matches(active, input)
+local function isLive(st)
+    return st == Enum.UserInputState.Begin or st == Enum.UserInputState.Change
+end
+
+local function sameInput(active, input)
     return input == active or (active.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
 end
 
--- ---- ONE global listener pair for every button -------------------------------------
 local Press = nil
 addConn(UIS.InputChanged:Connect(function(input)
-    if Press and matches(Press.input, input) then
+    if Press and sameInput(Press.input, input) then
         local d = (input.Position - Press.pos).Magnitude
         if d > Press.max then
             Press.max = d
@@ -1900,8 +2381,12 @@ addConn(UIS.InputChanged:Connect(function(input)
     end
 end))
 
--- scroll-guarded tap so vertical scrolling on mobile never triggers a press
-local function tap(btn, scroll, callback)
+local Kit = { Sync = {}, Scroll = nil, Elements = {} }
+
+-- scroll-guarded tap: a vertical drag on mobile never fires the callback; double-fire guard 0.12s
+function Kit.tap(btn, callback)
+    local scroll = Kit.Scroll
+    local last = 0
     btn.InputBegan:Connect(function(input)
         if input.UserInputState == Enum.UserInputState.Begin and isPointer(input) then
             Press = { input = input, pos = input.Position, max = 0, y = scroll and scroll.CanvasPosition.Y or 0 }
@@ -1910,17 +2395,31 @@ local function tap(btn, scroll, callback)
     btn.Activated:Connect(function()
         local p = Press
         Press = nil
-        if not p or (p.max <= 10 and (not scroll or math.abs(scroll.CanvasPosition.Y - p.y) <= 4)) then
-            callback()
+        if p and not (p.max <= 10 and (not scroll or math.abs(scroll.CanvasPosition.Y - p.y) <= 4)) then
+            return
+        end
+        local now = os.clock()
+        if now - last < 0.12 or State.Unloaded then
+            return
+        end
+        last = now
+        local ok, err = pcall(callback, btn)
+        if not ok then
+            State.Status = "Action failed"
+            warn("[TEAM AKI] " .. tostring(err))
         end
     end)
 end
 
+function Kit.onSync(fn)
+    Kit.Sync[#Kit.Sync + 1] = fn
+end
+
 -- generic drag helper: onStart(input) -> state|nil, onMove(state, dx, dy, moved), onEnd(state, moved)
-local function makeDrag(handle, onStart, onMove, onEnd)
+function Kit.drag(handle, onStart, onMove, onEnd)
     local active, startIn, st, moved = nil, nil, nil, 0
     handle.InputBegan:Connect(function(input)
-        if active or not isPointer(input) then
+        if active or not isPointer(input) or input.UserInputState ~= Enum.UserInputState.Begin then
             return
         end
         local s = onStart(input)
@@ -1929,27 +2428,28 @@ local function makeDrag(handle, onStart, onMove, onEnd)
         end
     end)
     addConn(UIS.InputChanged:Connect(function(input)
-        if active and matches(active, input) then
+        if active and sameInput(active, input) then
             local d = input.Position - startIn
             moved = math.max(moved, d.Magnitude)
             onMove(st, d.X, d.Y, moved)
         end
     end))
     addConn(UIS.InputEnded:Connect(function(input)
-        if active and (input == active or not isActive(active.UserInputState)) then
+        if active and (input == active or not isLive(active.UserInputState)) then
+            local s, m = st, moved
             active = nil
             if onEnd then
-                onEnd(st, moved)
+                onEnd(s, m)
             end
         end
     end))
 end
 
--- ---- ONE global listener pair for every slider ---------------------------------------
+-- ONE global listener pair for every slider
 local SD = nil
 addConn(UIS.InputChanged:Connect(function(input)
     local d = SD
-    if not d or not matches(d.input, input) then
+    if not d or not sameInput(d.input, input) then
         return
     end
     local dx, dy = math.abs(input.Position.X - d.p0.X), math.abs(input.Position.Y - d.p0.Y)
@@ -1960,11 +2460,13 @@ addConn(UIS.InputChanged:Connect(function(input)
             if d.scroll then
                 d.scroll.ScrollingEnabled = true
             end
+            d.release()
         elseif dx > 7 and dx >= dy then
             d.drag = true
             if d.scroll then
                 d.scroll.ScrollingEnabled = false
             end
+            d.grab()
             d.apply(input.Position.X)
         end
     else
@@ -1973,377 +2475,979 @@ addConn(UIS.InputChanged:Connect(function(input)
 end))
 addConn(UIS.InputEnded:Connect(function(input)
     local d = SD
-    if d and (input == d.input or not isActive(d.input.UserInputState)) then
+    if d and (input == d.input or not isLive(d.input.UserInputState)) then
+        SD = nil
         if not d.drag and math.abs(input.Position.X - d.p0.X) <= 7 and math.abs(input.Position.Y - d.p0.Y) <= 7 then
             d.apply(input.Position.X)
         end
         if d.scroll then
             d.scroll.ScrollingEnabled = true
         end
-        SD = nil
+        d.release()
     end
 end))
 
-local SyncCallbacks = {}
 function UI.syncAll()
-    for _, fn in ipairs(SyncCallbacks) do
+    for _, fn in ipairs(Kit.Sync) do
         pcall(fn)
     end
 end
 
--- ============================================================================
--- [11] PANEL SHELL
--- ============================================================================
-local MainGui = mk("ScreenGui", { Name = "TEAM_AKI_OBBY_Hub", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000 })
-mountGui(MainGui)
-local RootScale = mk("UIScale", {}, MainGui)
-local BASE_W, BASE_H = 330, 400
+-- ---- buttons: filled (Aura Red) / tonal (dark red) / outlined (matte) ----------------------
+local Variants = {
+    filled = { bg = T.Primary, hover = T.PrimaryHover, press = T.PrimaryPressed, fg = T.OnPrimary },
+    tonal = { bg = T.Container, hover = T.ContainerHover, press = T.ContainerPressed, fg = T.Highlight, stroke = T.Primary, strokeT = 0.6 },
+    outlined = { bg = T.Surface2, hover = T.Control, press = T.ControlHover, fg = T.Text, stroke = T.Outline, strokeHover = T.OutlineHi },
+}
 
-local MainCard = mk("Frame", {
-    Name = "MainCard", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(BASE_W, BASE_H),
-    BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.12, BorderSizePixel = 0, ClipsDescendants = true,
-    Active = true, Visible = false, ZIndex = 2,
-}, MainGui)
-corner(MainCard, 18)
-stroke(MainCard, 1.4, 0.45)
-mk("UIGradient", {
-    Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 44, 72)),
-        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(13, 18, 30)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 32, 54)),
-    }),
-    Rotation = 135,
-}, MainCard)
-
-local function clampPanel()
-    local cam = Workspace.CurrentCamera
-    if not cam then
-        return
-    end
-    local vp = cam.ViewportSize / math.max(RootScale.Scale, 0.5)
-    local maxX = math.max(vp.X * 0.5 - BASE_W * 0.5 + 40, 20)
-    local maxY = math.max(vp.Y * 0.5 - BASE_H * 0.5 + 40, 20)
-    local pos = MainCard.Position
-    MainCard.Position = UDim2.new(0.5, math.clamp(pos.X.Offset, -maxX, maxX), 0.5, math.clamp(pos.Y.Offset, -maxY, maxY))
-end
-
-local function updateLayout()
-    local cam = Workspace.CurrentCamera
-    if cam then
-        local vp = cam.ViewportSize
-        RootScale.Scale = math.clamp(math.min((vp.X * 0.86) / BASE_W, (vp.Y * 0.80) / BASE_H), 0.55, 1.1)
-        clampPanel()
-    end
-end
-
-do
-    local viewportConn = nil
-    local function bindCam()
-        if viewportConn then
-            pcall(function()
-                viewportConn:Disconnect()
-            end)
+function Kit.button(parent, str, variant, size, textSize)
+    local v = Variants[variant] or Variants.outlined
+    local b = new("TextButton", {
+        Size = size or UDim2.new(1, 0, 0, 44), BackgroundColor3 = v.bg, AutoButtonColor = false, BorderSizePixel = 0,
+        Text = str, TextColor3 = v.fg, Font = F.Bold, TextSize = textSize or 13, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, parent)
+    corner(b, R.MD)
+    local st = v.stroke and stroke(b, v.stroke, 1, v.strokeT or 0) or nil
+    local sc = new("UIScale", { Scale = 1 }, b)
+    local hovering, pressing = false, false
+    local function paint()
+        Anim.to(b, { BackgroundColor3 = pressing and v.press or (hovering and v.hover or v.bg) }, 0.12, nil, nil, "c")
+        if st and v.strokeHover then
+            Anim.to(st, { Color = hovering and v.strokeHover or v.stroke }, 0.12, nil, nil, "c")
         end
-        local cam = Workspace.CurrentCamera
-        if cam then
-            viewportConn = addConn(cam:GetPropertyChangedSignal("ViewportSize"):Connect(updateLayout))
-        end
-        updateLayout()
+        Anim.to(sc, { Scale = pressing and 0.96 or 1 }, 0.1, nil, nil, "s")
     end
-    bindCam()
-    addConn(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindCam))
-end
-
-local function pointIn(gui, pos, pad)
-    local p, s = gui.AbsolutePosition, gui.AbsoluteSize
-    return pos.X >= p.X - pad and pos.X <= p.X + s.X + pad and pos.Y >= p.Y - pad and pos.Y <= p.Y + s.Y + pad
-end
-
-local TabPages, TabButtons = {}, {}
-
-do -- header (drag handle + minimize + close)
-    local header = mk("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8), Size = UDim2.new(1, -16, 0, 38),
-        BackgroundColor3 = P.Card, BackgroundTransparency = 0.45, BorderSizePixel = 0,
-    }, MainCard)
-    corner(header, 13)
-    stroke(header, 1, 0.6)
-    local badge = mk("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.fromOffset(176, 24),
-        BackgroundColor3 = P.Accent, BackgroundTransparency = 0.68, BorderSizePixel = 0,
-    }, header)
-    corner(badge, 8)
-    stroke(badge, 1.1, 0.34, P.Glow)
-    mk("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Font = FB, Text = PANEL_NAME, TextSize = 11.5, TextColor3 = P.Text }, badge)
-
-    local actions = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(62, 26) }, header)
-    mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 6) }, actions)
-    UI.MinimizeBtn = pill(actions, "-", 26, 26, P.Soft)
-    UI.MinimizeBtn.TextSize = 14
-    UI.CloseBtn = pill(actions, "x", 26, 26, P.Danger)
-    UI.CloseBtn.TextSize = 14
-
-    makeDrag(header, function(input)
-        if not MainCard.Visible or pointIn(UI.MinimizeBtn, input.Position, 3) or pointIn(UI.CloseBtn, input.Position, 3) then
-            return nil
-        end
-        return { pos = MainCard.Position }
-    end, function(st, dx, dy)
-        local s = math.max(RootScale.Scale, 0.5)
-        MainCard.Position = UDim2.new(st.pos.X.Scale, st.pos.X.Offset + dx / s, st.pos.Y.Scale, st.pos.Y.Offset + dy / s)
-        clampPanel()
+    b.MouseEnter:Connect(function()
+        hovering = true
+        paint()
     end)
-end
-
-do -- tabs
-    local tabBar = mk("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 52), Size = UDim2.new(1, -16, 0, 28),
-        BackgroundColor3 = P.Card, BackgroundTransparency = 0.5, BorderSizePixel = 0,
-    }, MainCard)
-    corner(tabBar, 11)
-    mk("UIPadding", { PaddingLeft = UDim.new(0, 3), PaddingRight = UDim.new(0, 3), PaddingTop = UDim.new(0, 3), PaddingBottom = UDim.new(0, 3) }, tabBar)
-    local tabOrder = { "Obby", "Points", "Utils", "FPS", "Setup" }
-    mk("UIGridLayout", {
-        CellSize = UDim2.new(1 / #tabOrder, -3, 1, 0), CellPadding = UDim2.fromOffset(3, 0),
-        HorizontalAlignment = Enum.HorizontalAlignment.Center, VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
-    }, tabBar)
-    local holder = mk("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 86), Size = UDim2.new(1, -16, 1, -94), BackgroundTransparency = 1,
-    }, MainCard)
-
-    local function switchTab(name)
-        S.ActiveTab = name
-        for n, page in pairs(TabPages) do
-            page.Visible = (n == name)
+    b.MouseLeave:Connect(function()
+        hovering, pressing = false, false
+        paint()
+    end)
+    b.InputBegan:Connect(function(input)
+        if isPointer(input) and input.UserInputState == Enum.UserInputState.Begin then
+            pressing = true
+            paint()
         end
-        for n, btn in pairs(TabButtons) do
-            local act = (n == name)
-            btn.BackgroundColor3 = act and P.Accent or P.Card
-            btn.BackgroundTransparency = act and 0.32 or 1
-            btn.TextColor3 = act and P.Text or P.Sub
+    end)
+    b.InputEnded:Connect(function(input)
+        if isPointer(input) then
+            pressing = false
+            if input.UserInputType == Enum.UserInputType.Touch then
+                hovering = false
+            end
+            paint()
         end
-        UI.markListDirty()
-    end
-
-    for idx, name in ipairs(tabOrder) do
-        local page = mk("ScrollingFrame", {
-            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
-            BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = P.Accent, ScrollBarImageTransparency = 0.35,
-            ElasticBehavior = Enum.ElasticBehavior.WhenScrollable, CanvasSize = UDim2.fromOffset(0, 0),
-            AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = (name == S.ActiveTab),
-        }, holder)
-        mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center, Padding = UDim.new(0, 6) }, page)
-        mk("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 1), PaddingRight = UDim.new(0, 6) }, page)
-        TabPages[name] = page
-
-        local act = (name == S.ActiveTab)
-        local btn = mk("TextButton", {
-            LayoutOrder = idx, Font = FM, Text = name, TextSize = 10, AutoButtonColor = false, BorderSizePixel = 0,
-            BackgroundColor3 = act and P.Accent or P.Card, BackgroundTransparency = act and 0.32 or 1, TextColor3 = act and P.Text or P.Sub,
-        }, tabBar)
-        corner(btn, 8)
-        btn.Activated:Connect(function()
-            switchTab(name)
-        end)
-        TabButtons[name] = btn
-    end
+    end)
+    return b
 end
 
--- ============================================================================
--- [12] COMPONENT BUILDERS
--- ============================================================================
-local function addSection(page, order, title)
-    local h = mk("Frame", { LayoutOrder = order, Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, page)
-    corner(mk("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 2, 0.5, 0), Size = UDim2.fromOffset(3, 10), BackgroundColor3 = P.Glow, BorderSizePixel = 0 }, h), -1)
-    local l = label(h, string.upper(title), 10, FB, P.Edge)
-    l.AnchorPoint, l.Position, l.Size = Vector2.new(0, 0.5), UDim2.new(0, 10, 0.5, 0), UDim2.new(1, -12, 1, 0)
-    mk("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 2, 1, 0), Size = UDim2.new(1, -4, 0, 1), BackgroundColor3 = P.Edge, BackgroundTransparency = 0.8, BorderSizePixel = 0 }, h)
-    return h, l
+-- ---- layout containers ----------------------------------------------------------------------
+function Kit.page()
+    local sf = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = T.Primary, ScrollBarImageTransparency = 0.45,
+        ElasticBehavior = Enum.ElasticBehavior.Never,
+    }, nil)
+    new("UIListLayout", { Padding = UDim.new(0, 12), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+    pad(sf, 12, 12, 12, 16)
+    return sf
 end
 
--- card with a title (+ optional subtitle) reserving rightW pixels for controls
-local function titled(page, order, title, sub, rightW)
-    local r = card(page, sub and 44 or 36, order)
-    local l = label(r, title, 12, FM, P.Text)
-    l.AnchorPoint, l.Position, l.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, sub and 0.28 or 0.5, 0), UDim2.new(1, -rightW, 0, 16)
+-- card with a title header; rows are added with Kit.* row builders. returns card, titleLabel
+function Kit.card(page, title)
+    local f = new("Frame", {
+        LayoutOrder = nextOrder(page), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = T.Surface1, BorderSizePixel = 0,
+    }, page)
+    corner(f, R.LG)
+    stroke(f, T.Outline, 1, 0)
+    new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, f)
+    pad(f, 0, 0, 0, 6)
+    local head = new("Frame", { LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, BorderSizePixel = 0 }, f)
+    local bar = new("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.5, 0), Size = UDim2.fromOffset(4, 14),
+        BackgroundColor3 = T.Primary, BorderSizePixel = 0,
+    }, head)
+    corner(bar, R.FULL)
+    local t = text(head, title, 14, T.Text, F.Bold)
+    t.Position, t.Size = UDim2.fromOffset(28, 0), UDim2.new(1, -42, 1, 0)
+    return f, t
+end
+
+local function divider(row)
+    new("Frame", {
+        Size = UDim2.new(1, -28, 0, 1), Position = UDim2.fromOffset(14, 0), BackgroundColor3 = T.Outline,
+        BackgroundTransparency = 0.35, BorderSizePixel = 0, ZIndex = 1,
+    }, row)
+end
+
+-- non-interactive row
+function Kit.plain(parent, h, withDivider)
+    local f = new("Frame", {
+        LayoutOrder = nextOrder(parent), Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, parent)
+    if withDivider ~= false then
+        divider(f)
+    end
+    return f
+end
+
+-- tappable row with hover / press surface
+local function tapRow(parent, h, order)
+    local b = new("TextButton", {
+        LayoutOrder = order or nextOrder(parent), Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = T.Surface2,
+        BackgroundTransparency = 1, AutoButtonColor = false, Text = "", BorderSizePixel = 0,
+    }, parent)
+    divider(b)
+    b.MouseEnter:Connect(function()
+        Anim.to(b, { BackgroundTransparency = 0.35 }, 0.12, nil, nil, "h")
+    end)
+    b.MouseLeave:Connect(function()
+        Anim.to(b, { BackgroundTransparency = 1 }, 0.12, nil, nil, "h")
+    end)
+    b.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            Anim.to(b, { BackgroundTransparency = 1 }, 0.15, nil, nil, "h")
+        end
+    end)
+    return b
+end
+
+local function titleSub(row, title, sub, rightInset)
+    local t = text(row, title, 14, T.Text, F.Med)
+    t.Position = UDim2.fromOffset(14, sub and 11 or 0)
+    t.Size = UDim2.new(1, -(rightInset or 90), 0, sub and 18 or row.Size.Y.Offset)
+    local s = nil
     if sub then
-        local s = label(r, sub, 10, FR, P.Sub)
-        s.AnchorPoint, s.Position, s.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, 0.76, 0), UDim2.new(1, -rightW, 0, 13)
+        s = text(row, sub, 11, T.Muted, F.Reg)
+        s.Position, s.Size = UDim2.fromOffset(14, 31), UDim2.new(1, -(rightInset or 90), 0, 16)
     end
-    return r, l
+    return t, s
 end
 
-local function addToggle(page, order, title, sub, get, set)
-    local r = titled(page, order, title, sub, 50)
-    local sw = mk("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(40, 22), Text = "", AutoButtonColor = false, BorderSizePixel = 0 }, r)
-    corner(sw, -1)
-    local knob = mk("Frame", { AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = P.Text, BorderSizePixel = 0 }, sw)
-    corner(knob, -1)
-    local function sync()
-        local on = get()
-        sw.BackgroundColor3 = on and P.Glow or P.Off
-        sw.BackgroundTransparency = on and 0.14 or 0.38
-        knob.Position = on and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
-    end
-    sync()
-    SyncCallbacks[#SyncCallbacks + 1] = sync
-    tap(sw, page, function()
-        set(not get())
-        UI.syncAll()
-        scheduleSave()
-    end)
-end
+-- ---- M3 switch ---------------------------------------------------------------------------------
+function Kit.toggle(parent, title, sub, get, set)
+    local row = tapRow(parent, sub and 62 or 52)
+    titleSub(row, title, sub, 96)
+    local glow = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -9, 0.5, 0), Size = UDim2.fromOffset(62, 40),
+        BackgroundColor3 = T.Primary, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1,
+    }, row)
+    corner(glow, R.FULL)
+    local track = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(52, 30),
+        BackgroundColor3 = T.Control, BorderSizePixel = 0, ZIndex = 2,
+    }, row)
+    corner(track, R.FULL)
+    local ts = stroke(track, T.OutlineHi, 1.5, 0)
+    local thumb = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 15, 0.5, 0), Size = UDim2.fromOffset(16, 16),
+        BackgroundColor3 = T.Muted, BorderSizePixel = 0, ZIndex = 3,
+    }, track)
+    corner(thumb, R.FULL)
 
-local function addAction(page, order, title, sub, btnText, cb, accent, w)
-    w = w or 74
-    local r = titled(page, order, title, sub, w + 8)
-    local b = pill(r, btnText, w, 24, accent or P.Accent)
-    b.AnchorPoint, b.Position = Vector2.new(1, 0.5), UDim2.new(1, 0, 0.5, 0)
-    tap(b, page, function()
-        cb(b)
-    end)
-    return r, b
-end
-
-local function addSegment(page, order, title, options, get, set)
-    local r = card(page, 36, order)
-    local l = label(r, title, 12, FM, P.Text)
-    l.AnchorPoint, l.Position, l.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, 0.5, 0), UDim2.new(1, -(#options * 50 + 6), 0, 16)
-    local btns = {}
-    for i, opt in ipairs(options) do
-        local b = pill(r, opt, 46, 24)
-        b.AnchorPoint, b.Position = Vector2.new(1, 0.5), UDim2.new(1, -((#options - i) * 50), 0.5, 0)
-        btns[opt] = b
-        tap(b, page, function()
-            set(opt)
-            UI.syncAll()
-            scheduleSave()
-        end)
-    end
-    SyncCallbacks[#SyncCallbacks + 1] = function()
-        for opt, b in pairs(btns) do
-            local on = (get() == opt)
-            b.BackgroundColor3 = on and P.Accent or P.Soft
-            b.BackgroundTransparency = on and 0.2 or 0.45
-        end
-    end
-    UI.syncAll()
-end
-
-local function addInput(page, order, placeholder, btnText, cb)
-    local r = card(page, 38, order)
-    local box = textbox(r, placeholder)
-    box.AnchorPoint, box.Position, box.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, 0.5, 0), UDim2.new(1, -86, 0, 24)
-    local b = pill(r, btnText, 78, 24, P.Accent)
-    b.AnchorPoint, b.Position = Vector2.new(1, 0.5), UDim2.new(1, 0, 0.5, 0)
-    tap(b, page, function()
-        cb(box)
-    end)
-    return box
-end
-
-local function addSlider(page, order, title, lo, hi, step, fmt, get, set)
-    local r = card(page, 52, order)
-    local l = label(r, title, 12, FM, P.Text)
-    l.Size = UDim2.new(1, -112, 0, 18)
-    local minus = pill(r, "-", 22, 20)
-    minus.AnchorPoint, minus.Position, minus.TextSize = Vector2.new(1, 0), UDim2.new(1, -84, 0, 0), 13
-    local plus = pill(r, "+", 22, 20)
-    plus.AnchorPoint, plus.Position, plus.TextSize = Vector2.new(1, 0), UDim2.new(1, 0, 0, 0), 13
-    local val = label(r, "", 11, FC, P.Glow)
-    val.AnchorPoint, val.Position, val.Size, val.TextXAlignment = Vector2.new(1, 0), UDim2.new(1, -24, 0, 0), UDim2.fromOffset(58, 20), Enum.TextXAlignment.Center
-    local hit = mk("TextButton", { BackgroundTransparency = 1, Text = "", AutoButtonColor = false, AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 2), Size = UDim2.new(1, 0, 0, 24) }, r)
-    local track = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 0, 0, 6), BackgroundColor3 = P.Off, BackgroundTransparency = 0.4, BorderSizePixel = 0 }, hit)
-    corner(track, -1)
-    local fill = mk("Frame", { Size = UDim2.fromScale(0.5, 1), BackgroundColor3 = P.Accent, BorderSizePixel = 0 }, track)
-    corner(fill, -1)
-    local thumb = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(14, 14), BackgroundColor3 = P.Text, BorderSizePixel = 0 }, track)
-    corner(thumb, -1)
-    stroke(thumb, 1.2, 0.3, P.Accent)
-
-    local function sync()
-        local v = math.clamp(get(), lo, hi)
-        local ratio = (v - lo) / math.max(hi - lo, 0.0001)
-        fill.Size = UDim2.fromScale(ratio, 1)
-        thumb.Position = UDim2.fromScale(ratio, 0.5)
-        val.Text = fmt(v)
-    end
-    sync()
-    SyncCallbacks[#SyncCallbacks + 1] = sync
-
-    local function apply(raw)
-        local stepped = math.round((raw - lo) / step) * step + lo
-        set(math.clamp(math.round(stepped * 1000) / 1000, lo, hi))
-        sync()
-        scheduleSave()
-    end
-    local function fromX(x)
-        apply(lo + (hi - lo) * math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1))
-    end
-    tap(minus, page, function()
-        apply(get() - step)
-    end)
-    tap(plus, page, function()
-        apply(get() + step)
-    end)
-    hit.InputBegan:Connect(function(input)
-        if SD or input.UserInputState ~= Enum.UserInputState.Begin or not isPointer(input) then
+    local shown = nil
+    local function render(on, animate)
+        if on == shown then
             return
         end
-        SD = { input = input, p0 = input.Position, scroll = page, y0 = page.CanvasPosition.Y, apply = fromX, drag = false }
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
-            SD.drag = true
-            page.ScrollingEnabled = false
-            fromX(input.Position.X)
+        shown = on
+        local d = animate and 0.22 or 0
+        Anim.to(track, { BackgroundColor3 = on and T.Primary or T.Control }, d, nil, nil, "c")
+        Anim.to(ts, { Color = on and T.Primary or T.OutlineHi }, d, nil, nil, "c")
+        Anim.to(thumb, {
+            Position = UDim2.new(0, on and 37 or 15, 0.5, 0), Size = on and UDim2.fromOffset(22, 22) or UDim2.fromOffset(16, 16),
+            BackgroundColor3 = on and T.OnPrimary or T.Muted,
+        }, d, nil, nil, "t")
+        Anim.to(glow, { BackgroundTransparency = on and 0.8 or 1 }, d, nil, nil, "g")
+    end
+    row.InputBegan:Connect(function(input)
+        if isPointer(input) and input.UserInputState == Enum.UserInputState.Begin then
+            Anim.to(thumb, { Size = UDim2.fromOffset(26, 26) }, 0.1, nil, nil, "t")
         end
+    end)
+    row.InputEnded:Connect(function(input)
+        if isPointer(input) then
+            Anim.to(thumb, { Size = shown and UDim2.fromOffset(22, 22) or UDim2.fromOffset(16, 16) }, 0.12, nil, nil, "t")
+        end
+    end)
+    Kit.tap(row, function()
+        set(not (get() == true))
+        render(get() == true, true)
+    end)
+    Kit.onSync(function()
+        render(get() == true, true)
+    end)
+    render(get() == true, false)
+    return row
+end
+
+-- ---- M3 slider with live value chip ---------------------------------------------------------
+function Kit.slider(parent, title, min, max, step, fmt, get, set)
+    local scroll = Kit.Scroll
+    local row = Kit.plain(parent, 70)
+    local t = text(row, title, 14, T.Text, F.Med)
+    t.Position, t.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -110, 0, 20)
+    local chip = new("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 9), Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
+        BackgroundColor3 = T.Container, BorderSizePixel = 0, Text = "", TextColor3 = T.Highlight, Font = F.Bold, TextSize = 12,
+    }, row)
+    corner(chip, R.FULL)
+    pad(chip, 10, 0, 10, 0)
+    local track = new("Frame", {
+        Position = UDim2.fromOffset(14, 50), Size = UDim2.new(1, -28, 0, 6), BackgroundColor3 = T.Control, BorderSizePixel = 0,
+    }, row)
+    corner(track, R.FULL)
+    local fill = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.Primary, BorderSizePixel = 0 }, track)
+    corner(fill, R.FULL)
+    local halo = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(36, 36),
+        BackgroundColor3 = T.Primary, BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, track)
+    corner(halo, R.FULL)
+    local thumb = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = T.OnPrimary, BorderSizePixel = 0, ZIndex = 2,
+    }, track)
+    corner(thumb, R.FULL)
+    stroke(thumb, T.Primary, 3, 0)
+    local hit = new("Frame", { Position = UDim2.fromOffset(0, 30), Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Active = true }, row)
+
+    local cur = nil
+    local function paint(v)
+        local ratio = math.clamp((v - min) / (max - min), 0, 1)
+        fill.Size = UDim2.fromScale(ratio, 1)
+        thumb.Position = UDim2.fromScale(ratio, 0.5)
+        halo.Position = UDim2.fromScale(ratio, 0.5)
+        chip.Text = fmt(v)
+    end
+    local function apply(x)
+        local w = math.max(track.AbsoluteSize.X, 1)
+        local ratio = math.clamp((x - track.AbsolutePosition.X) / w, 0, 1)
+        local v = min + math.floor(ratio * (max - min) / step + 0.5) * step
+        v = math.clamp(v, min, max)
+        v = tonumber(string.format("%.4f", v)) or v
+        if v ~= cur then
+            cur = v
+            local ok, err = pcall(set, v)
+            if not ok then
+                warn("[TEAM AKI] " .. tostring(err))
+            end
+        end
+        paint(v)
+    end
+    hit.InputBegan:Connect(function(input)
+        if SD or not isPointer(input) or input.UserInputState ~= Enum.UserInputState.Begin then
+            return
+        end
+        SD = {
+            input = input, p0 = input.Position, scroll = scroll, y0 = scroll and scroll.CanvasPosition.Y or 0, drag = false, apply = apply,
+            grab = function()
+                Anim.to(halo, { BackgroundTransparency = 0.72 }, 0.12, nil, nil, "h")
+            end,
+            release = function()
+                Anim.to(halo, { BackgroundTransparency = 1 }, 0.2, nil, nil, "h")
+            end,
+        }
+    end)
+    Kit.onSync(function()
+        cur = get()
+        paint(math.clamp(cur, min, max))
+    end)
+    cur = get()
+    paint(math.clamp(cur, min, max))
+    return row
+end
+
+-- ---- M3 segmented button (sliding indicator) ---------------------------------------------------
+function Kit.segmented(parent, title, options, get, set)
+    local n = #options
+    local row = Kit.plain(parent, title and 80 or 58)
+    if title then
+        local t = text(row, title, 14, T.Text, F.Med)
+        t.Position, t.Size = UDim2.fromOffset(14, 9), UDim2.new(1, -28, 0, 20)
+    end
+    local box = new("Frame", {
+        Position = UDim2.fromOffset(14, title and 34 or 11), Size = UDim2.new(1, -28, 0, 38), BackgroundColor3 = T.Control, BorderSizePixel = 0,
+    }, row)
+    corner(box, R.FULL)
+    stroke(box, T.Outline, 1, 0)
+    local ind = new("Frame", {
+        Position = UDim2.new(0, 3, 0, 3), Size = UDim2.new(1 / n, -6, 1, -6), BackgroundColor3 = T.Container, BorderSizePixel = 0,
+    }, box)
+    corner(ind, R.FULL)
+    stroke(ind, T.Primary, 1, 0.35)
+    local btns = {}
+    local shown = nil
+    local function render(animate)
+        local cur = get()
+        if cur == shown then
+            return
+        end
+        shown = cur
+        for i, o in ipairs(options) do
+            local val = type(o) == "table" and o.Value or o
+            local active = val == cur
+            if active then
+                Anim.to(ind, { Position = UDim2.new((i - 1) / n, 3, 0, 3) }, animate and 0.25 or 0, nil, nil, "p")
+            end
+            Anim.to(btns[i], { TextColor3 = active and T.Highlight or T.Muted }, animate and 0.18 or 0, nil, nil, "c")
+        end
+    end
+    for i, o in ipairs(options) do
+        local val = type(o) == "table" and o.Value or o
+        local lbl = type(o) == "table" and o.Label or o
+        local b = new("TextButton", {
+            Position = UDim2.fromScale((i - 1) / n, 0), Size = UDim2.fromScale(1 / n, 1), BackgroundTransparency = 1, AutoButtonColor = false,
+            Text = lbl, Font = F.Bold, TextSize = 12, TextColor3 = T.Muted, BorderSizePixel = 0, ZIndex = 2,
+        }, box)
+        btns[i] = b
+        Kit.tap(b, function()
+            set(val)
+            render(true)
+        end)
+    end
+    Kit.onSync(function()
+        render(true)
+    end)
+    render(false)
+    return row
+end
+
+-- ---- text input ------------------------------------------------------------------------------------
+function Kit.textbox(parent, placeholder)
+    local tb = new("TextBox", {
+        BackgroundColor3 = T.Control, BorderSizePixel = 0, Font = F.Med, PlaceholderText = placeholder, PlaceholderColor3 = T.Muted,
+        Text = "", TextSize = 13, TextColor3 = T.Text, ClearTextOnFocus = false, TextXAlignment = XL, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, parent)
+    corner(tb, R.SM)
+    pad(tb, 12, 0, 12, 0)
+    local st = stroke(tb, T.Outline, 1, 0)
+    tb.Focused:Connect(function()
+        Anim.to(st, { Color = T.Primary }, 0.15, nil, nil, "c")
+    end)
+    tb.FocusLost:Connect(function()
+        Anim.to(st, { Color = T.Outline }, 0.15, nil, nil, "c")
+    end)
+    return tb
+end
+
+-- row: title + subtitle on the left, one button on the right
+function Kit.action(parent, title, sub, btnText, variant, callback, btnWidth)
+    local row = Kit.plain(parent, sub and 62 or 56)
+    local w = btnWidth or 96
+    titleSub(row, title, sub, w + 30)
+    local b = Kit.button(row, btnText, variant, UDim2.fromOffset(w, 38), 12)
+    b.AnchorPoint, b.Position = Vector2.new(1, 0.5), UDim2.new(1, -14, 0.5, 0)
+    Kit.tap(b, callback)
+    return row, b
+end
+
+-- row with text on the left and small buttons on the right: btns = { {text, variant, fn}, ... }
+function Kit.listRow(parent, order, title, sub, btns, titleColor)
+    local row = new("Frame", { LayoutOrder = order, Size = UDim2.new(1, 0, 0, 60), BackgroundTransparency = 1, BorderSizePixel = 0 }, parent)
+    divider(row)
+    local right = #btns * 52 + 18
+    local t = text(row, title, 13, titleColor or T.Text, F.Med)
+    t.Position, t.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -right - 14, 0, 18)
+    local s = text(row, sub, 11, T.Muted, F.Reg)
+    s.Position, s.Size = UDim2.fromOffset(14, 31), UDim2.new(1, -right - 14, 0, 16)
+    local holder = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(#btns * 52, 36), BackgroundTransparency = 1,
+    }, row)
+    new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
+    local made = {}
+    for i, def in ipairs(btns) do
+        local b = Kit.button(holder, def[1], def[2], UDim2.fromOffset(48, 36), 11)
+        b.LayoutOrder = i
+        Kit.tap(b, def[3])
+        made[i] = b
+    end
+    return row, t, s, made
+end
+
+
+
+-- ============================================================================
+-- [11] LIVE GRAPH  (line + gradient area built from frames; real telemetry only)
+--      FPS  = measured frame rate        Ping = Roblox "Data Ping"
+--      Speed = real horizontal velocity of your character (walk / speed boost / fly / runner)
+-- ============================================================================
+local Graph = {
+    N = 60, H = 112, Hi = 60, Segs = {}, Bars = {},
+    Hist = { FPS = {}, Ping = {}, Speed = {} },
+    Metrics = {
+        FPS = { unit = "FPS", minHi = 60, dec = 0 },
+        Ping = { unit = "ms", minHi = 100, dec = 0 },
+        Speed = { unit = "st/s", minHi = 32, dec = 1 },
+    },
+}
+
+local function niceCeil(x)
+    if x <= 0 then
+        return 1
+    end
+    local e = 10 ^ math.floor(math.log10(x))
+    local f = x / e
+    local nf = (f <= 1 and 1) or (f <= 2 and 2) or (f <= 2.5 and 2.5) or (f <= 5 and 5) or 10
+    return nf * e
+end
+
+local function fmtNum(v, dec)
+    return string.format("%." .. tostring(dec or 0) .. "f", v)
+end
+
+function Graph.push(name, v)
+    local h = Graph.Hist[name]
+    h[#h + 1] = v
+    if #h > Graph.N then
+        table.remove(h, 1)
+    end
+end
+
+function Graph.build(row)
+    local H = Graph.H
+    Graph.Now = text(row, "-", 24, T.Text, F.Bold)
+    Graph.Now.Position, Graph.Now.Size = UDim2.fromOffset(14, 6), UDim2.new(0.5, -14, 0, 32)
+    Graph.Sub = text(row, "", 11, T.Muted, F.Reg, XR)
+    Graph.Sub.Position, Graph.Sub.Size = UDim2.new(0.5, 0, 0, 14), UDim2.new(0.5, -14, 0, 18)
+    local plot = new("Frame", {
+        Position = UDim2.fromOffset(14, 46), Size = UDim2.new(1, -28, 0, H), BackgroundColor3 = T.Surface2,
+        BorderSizePixel = 0, ClipsDescendants = true,
+    }, row)
+    corner(plot, R.MD)
+    stroke(plot, T.Outline, 1, 0)
+    for _, f in ipairs({ 0.25, 0.5, 0.75 }) do
+        new("Frame", {
+            Position = UDim2.new(0, 6, f, 0), Size = UDim2.new(1, -12, 0, 1), BackgroundColor3 = T.Outline,
+            BackgroundTransparency = 0.35, BorderSizePixel = 0,
+        }, plot)
+    end
+    local gradKeys = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.6), NumberSequenceKeypoint.new(1, 1) })
+    for i = 1, (Graph.N - 1) * 2 do
+        local bar = new("Frame", {
+            AnchorPoint = Vector2.new(0, 1), BackgroundColor3 = T.Primary, BorderSizePixel = 0, Visible = false, ZIndex = 2,
+        }, plot)
+        new("UIGradient", { Rotation = 90, Transparency = gradKeys }, bar)
+        Graph.Bars[i] = bar
+    end
+    for i = 1, Graph.N - 1 do
+        local seg = new("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = T.Primary, BorderSizePixel = 0, Visible = false, ZIndex = 3,
+        }, plot)
+        corner(seg, 1)
+        Graph.Segs[i] = seg
+    end
+    Graph.Halo = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(18, 18), BackgroundColor3 = T.Primary,
+        BackgroundTransparency = 0.78, BorderSizePixel = 0, Visible = false, ZIndex = 4,
+    }, plot)
+    corner(Graph.Halo, R.FULL)
+    Graph.Dot = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(8, 8), BackgroundColor3 = T.OnPrimary,
+        BorderSizePixel = 0, Visible = false, ZIndex = 5,
+    }, plot)
+    corner(Graph.Dot, R.FULL)
+    Graph.Top = text(plot, "", 10, T.Muted, F.Mono)
+    Graph.Top.Position, Graph.Top.Size, Graph.Top.ZIndex = UDim2.fromOffset(8, 3), UDim2.new(0.5, 0, 0, 12), 6
+    Graph.Bot = text(plot, "0", 10, T.Muted, F.Mono)
+    Graph.Bot.Position, Graph.Bot.Size, Graph.Bot.ZIndex = UDim2.new(0, 8, 1, -15), UDim2.new(0.5, 0, 0, 12), 6
+    Graph.Plot = plot
+    plot:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+        Graph.render()
     end)
 end
 
--- list row: title + subtitle + up to 4 small buttons { {text, accent, callback}, ... }
-local function addListRow(page, order, title, sub, buttons, color)
-    local r = card(page, 40, order)
-    local reserve = #buttons * 36 + 4
-    local t = label(r, title, 11.5, FM, color or P.Text)
-    t.AnchorPoint, t.Position, t.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, 0.30, 0), UDim2.new(1, -reserve, 0, 15)
-    local s = label(r, sub or "", 9.5, FR, P.Sub)
-    s.AnchorPoint, s.Position, s.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, 0.74, 0), UDim2.new(1, -reserve, 0, 12)
-    local btns = {}
-    for i, def in ipairs(buttons) do
-        local b = pill(r, def[1], 32, 24, def[2])
-        b.AnchorPoint, b.Position, b.TextSize = Vector2.new(1, 0.5), UDim2.new(1, -((#buttons - i) * 36), 0.5, 0), 9.5
-        tap(b, page, def[3])
-        btns[i] = b
+function Graph.render()
+    local plot = Graph.Plot
+    if not plot or not plot.Parent or State.Unloaded then
+        return
     end
-    return r, t, s, btns
+    local aw, ah = plot.AbsoluteSize.X, plot.AbsoluteSize.Y
+    if ah < 2 or aw < 2 then
+        return
+    end
+    local name = S.GraphMetric
+    local m, h = Graph.Metrics[name], Graph.Hist[name]
+    if not m or not h then
+        return
+    end
+    local H = Graph.H
+    local W = H * aw / ah -- local (unscaled) width: UIScale keeps the aspect ratio
+    local N, n = Graph.N, #h
+    local peak, sum, last = 0, 0, h[n] or 0
+    for i = 1, n do
+        local v = h[i]
+        sum = sum + v
+        if v > peak then
+            peak = v
+        end
+    end
+    local target = niceCeil(math.max(m.minHi, peak * 1.12))
+    Graph.Hi = Graph.Hi + (target - Graph.Hi) * 0.4
+    if math.abs(Graph.Hi - target) < target * 0.01 then
+        Graph.Hi = target
+    end
+    local hi = Graph.Hi
+
+    Graph.Now.Text = fmtNum(last, m.dec) .. " " .. m.unit
+    Graph.Sub.Text = n > 0 and ("avg " .. fmtNum(sum / n, m.dec) .. "  |  peak " .. fmtNum(peak, m.dec)) or ""
+    Graph.Top.Text = fmtNum(hi, hi < 10 and 1 or 0)
+
+    local padL, padR, padT, padB = 8, 8, 18, 8
+    local pw, ph = W - padL - padR, H - padT - padB
+    local base = H - padB
+    local function px(k) -- k = sample index 1..n, newest sample is always the right edge
+        return padL + ((N - n + k - 1) / (N - 1)) * pw
+    end
+    local function py(v)
+        return padT + ph * (1 - math.clamp(v, 0, hi) / hi)
+    end
+    for i = 1, N - 1 do
+        local seg, b1, b2 = Graph.Segs[i], Graph.Bars[i * 2 - 1], Graph.Bars[i * 2]
+        local k = i - (N - n)
+        if k >= 1 and k < n then
+            local x1, y1, x2, y2 = px(k), py(h[k]), px(k + 1), py(h[k + 1])
+            local dx, dy = x2 - x1, y2 - y1
+            seg.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
+            seg.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy) + 1.2, 2)
+            seg.Rotation = math.deg(math.atan2(dy, dx))
+            seg.Visible = true
+            local xm, ym1, ym2 = x1 + dx * 0.5, y1 + dy * 0.25, y1 + dy * 0.75
+            b1.Position, b1.Size = UDim2.fromOffset(x1, base), UDim2.fromOffset(dx * 0.5 + 0.8, math.max(base - ym1, 0))
+            b2.Position, b2.Size = UDim2.fromOffset(xm, base), UDim2.fromOffset(dx * 0.5 + 0.8, math.max(base - ym2, 0))
+            b1.Visible, b2.Visible = true, true
+        else
+            seg.Visible, b1.Visible, b2.Visible = false, false, false
+        end
+    end
+    if n >= 1 then
+        local p = UDim2.fromOffset(px(n), py(h[n]))
+        Graph.Dot.Position, Graph.Halo.Position = p, p
+        Graph.Dot.Visible, Graph.Halo.Visible = true, true
+    else
+        Graph.Dot.Visible, Graph.Halo.Visible = false, false
+    end
 end
+
+-- ============================================================================
+-- [12] PANEL SHELL  (header, tab bar, pages, floating toggle, open / close animation)
+-- ============================================================================
+local Shell = {
+    Open = false, Token = 0, Tab = nil, Pages = {}, TabBtns = {}, Built = false,
+    onTab = function() end, onShown = function() end,
+}
+local TAB_NAMES = { "Home", "Points", "Utils", "FPS", "Setup" }
+
+local function clampToScreen(obj, margin)
+    local gui = Shell.Gui
+    if not gui or not obj or not obj.Parent then
+        return
+    end
+    local vp, sz, pos, anc = gui.AbsoluteSize, obj.AbsoluteSize, obj.AbsolutePosition, obj.AnchorPoint
+    if vp.X < 1 or vp.Y < 1 then
+        return
+    end
+    local x = math.clamp(pos.X, margin, math.max(vp.X - sz.X - margin, margin))
+    local y = math.clamp(pos.Y, margin, math.max(vp.Y - sz.Y - margin, margin))
+    obj.Position = UDim2.fromOffset(x + sz.X * anc.X, y + sz.Y * anc.Y)
+end
+
+local function iconButton(parent, kind)
+    local b = Kit.button(parent, "", "outlined", UDim2.fromOffset(36, 36))
+    for i = 1, (kind == "close") and 2 or 1 do
+        new("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(kind == "close" and 15 or 13, 2),
+            Rotation = (kind == "close") and (i == 1 and 45 or -45) or 0, BackgroundColor3 = T.Text, BorderSizePixel = 0,
+        }, b)
+    end
+    return b
+end
+
+function Shell.setBadge(str, running)
+    local b = Shell.Badge
+    if not b then
+        return
+    end
+    if b.text.Text ~= str then
+        b.text.Text = str
+    end
+    if b.running ~= running then
+        b.running = running
+        Anim.to(b.frame, { BackgroundColor3 = running and T.Primary or T.Container }, 0.2, nil, nil, "c")
+        Anim.to(b.text, { TextColor3 = running and T.OnPrimary or T.Highlight }, 0.2, nil, nil, "c")
+        Anim.to(b.dot, { BackgroundColor3 = running and T.OnPrimary or T.Primary }, 0.2, nil, nil, "c")
+    end
+end
+
+function Shell.selectTab(name, instant)
+    if Shell.Tab == name or not Shell.Pages[name] then
+        return
+    end
+    local old, page = Shell.Pages[Shell.Tab], Shell.Pages[name]
+    Shell.Tab = name
+    S.ActiveTab = name
+    for i, tabName in ipairs(TAB_NAMES) do
+        local active = tabName == name
+        Anim.to(Shell.TabBtns[tabName], { TextColor3 = active and T.Text or T.Muted }, instant and 0 or 0.18, nil, nil, "c")
+        if active then
+            Anim.to(Shell.Indicator, { Position = UDim2.new((i - 0.5) / #TAB_NAMES, 0, 1, 0) }, instant and 0 or 0.3, nil, nil, "p")
+        end
+    end
+    if old then
+        old.Visible = false
+    end
+    page.Position = instant and UDim2.fromOffset(0, 0) or UDim2.fromOffset(0, 14)
+    page.Visible = true
+    if not instant then
+        Anim.to(page, { Position = UDim2.fromOffset(0, 0) }, 0.3, nil, nil, "p")
+    end
+    Shell.onTab(name)
+end
+
+function Shell.renderPill()
+    local p = Shell.Pill
+    if not p then
+        return
+    end
+    Anim.to(p.frame, { BackgroundColor3 = Shell.Open and T.Container or T.Surface1 }, 0.2, nil, nil, "c")
+    Anim.to(p.stroke, { Color = Shell.Open and T.Primary or T.OutlineHi }, 0.2, nil, nil, "c")
+    Anim.to(p.glow, { BackgroundTransparency = Shell.Open and 0.86 or 0.95 }, 0.25, nil, nil, "g")
+end
+
+function Shell.setOpen(v)
+    local holder = Shell.Holder
+    if State.Unloaded or not holder then
+        return
+    end
+    v = v and true or false
+    Shell.Open = v
+    Shell.Token = Shell.Token + 1
+    local tok = Shell.Token
+    local panel, ps = Shell.Panel, Shell.PanelScale
+    if v then
+        holder.Visible = true
+        Anim.to(panel, { GroupTransparency = 0 }, 0.28, nil, nil, "g")
+        Anim.to(ps, { Scale = 1 }, 0.34, nil, nil, "s")
+        Anim.to(panel, { Position = UDim2.fromScale(0.5, 0.5) }, 0.34, nil, nil, "p")
+        Anim.to(Shell.Aura, { BackgroundTransparency = 0.93 }, 0.34, nil, nil, "g")
+        Anim.to(Shell.BorderStroke, { Transparency = 0 }, 0.3, nil, nil, "g")
+        clampToScreen(holder, 6)
+        Shell.onShown()
+    else
+        local qi, ei = Enum.EasingStyle.Quad, Enum.EasingDirection.In
+        Anim.to(panel, { GroupTransparency = 1 }, 0.2, qi, ei, "g")
+        Anim.to(ps, { Scale = 0.94 }, 0.22, qi, ei, "s")
+        Anim.to(panel, { Position = UDim2.new(0.5, 0, 0.5, 12) }, 0.22, qi, ei, "p")
+        Anim.to(Shell.Aura, { BackgroundTransparency = 1 }, 0.2, qi, ei, "g")
+        Anim.to(Shell.BorderStroke, { Transparency = 1 }, 0.2, qi, ei, "g")
+        task.delay(0.24, function()
+            if tok == Shell.Token and not State.Unloaded and holder.Parent then
+                holder.Visible = false
+            end
+        end)
+    end
+    Shell.renderPill()
+end
+
+function Shell.toggle()
+    Shell.setOpen(not Shell.Open)
+end
+
+function Shell.fit()
+    local gui = Shell.Gui
+    if not gui then
+        return
+    end
+    local vp = gui.AbsoluteSize
+    if vp.X < 1 then
+        return
+    end
+    local s = math.clamp(math.min((vp.X - 16) / PW, (vp.Y - 16) / PH, 1.15), 0.45, 1.15)
+    if Shell.Fit then
+        Shell.Fit.Scale = s
+    end
+    if Shell.LoaderFit then
+        Shell.LoaderFit.Scale = math.clamp(math.min((vp.X - 24) / 320, 1.15), 0.6, 1.15)
+    end
+    clampToScreen(Shell.Holder, 6)
+    clampToScreen(Shell.Pill and Shell.Pill.frame, 6)
+end
+
+-- builds the empty shell (header, tabs, empty pages). Pages are filled by Pages.* afterwards.
+function Shell.build()
+    local gui = new("ScreenGui", {
+        Name = "TEAM_AKI_OBBY_Hub", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000,
+    }, nil)
+    mountGui(gui)
+    Shell.Gui = gui
+
+    local holder = new("Frame", {
+        Name = "Holder", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(PW, PH),
+        BackgroundTransparency = 1, Visible = false,
+    }, gui)
+    Shell.Holder = holder
+    Shell.Fit = new("UIScale", { Scale = 1 }, holder)
+    Shell.Aura = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 30, 1, 30),
+        BackgroundColor3 = T.Primary, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 0,
+    }, holder)
+    corner(Shell.Aura, R.XL + 12)
+
+    local panel = new("CanvasGroup", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 12), Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = T.Canvas, BorderSizePixel = 0, GroupTransparency = 1, ZIndex = 1,
+    }, holder)
+    corner(panel, R.XL)
+    Shell.Panel = panel
+    Shell.PanelScale = new("UIScale", { Scale = 0.94 }, panel)
+    local border = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 5 }, holder)
+    corner(border, R.XL)
+    Shell.BorderStroke = stroke(border, T.Outline, 1.5, 1)
+
+    -- header ---------------------------------------------------------------
+    local header = new("Frame", { Size = UDim2.new(1, 0, 0, 60), BackgroundColor3 = T.Surface1, BorderSizePixel = 0, Active = true }, panel)
+    local t1 = text(header, "TEAM AKI", 16, T.Text, F.Bold)
+    t1.Position, t1.Size = UDim2.fromOffset(16, 10), UDim2.fromOffset(120, 22)
+    local t2 = text(header, "Auto Obby", 11, T.Muted, F.Reg)
+    t2.Position, t2.Size = UDim2.fromOffset(16, 32), UDim2.fromOffset(120, 16)
+
+    local close = iconButton(header, "close")
+    close.AnchorPoint, close.Position = Vector2.new(1, 0.5), UDim2.new(1, -12, 0.5, 0)
+    local mini = iconButton(header, "mini")
+    mini.AnchorPoint, mini.Position = Vector2.new(1, 0.5), UDim2.new(1, -54, 0.5, 0)
+    Shell.CloseBtn, Shell.MiniBtn = close, mini
+
+    local bf = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -96, 0.5, 0), Size = UDim2.fromOffset(124, 28),
+        BackgroundColor3 = T.Container, BorderSizePixel = 0,
+    }, header)
+    corner(bf, R.FULL)
+    stroke(bf, T.Primary, 1, 0.6)
+    local bdot = new("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 11, 0.5, 0), Size = UDim2.fromOffset(8, 8),
+        BackgroundColor3 = T.Primary, BorderSizePixel = 0,
+    }, bf)
+    corner(bdot, R.FULL)
+    local btxt = text(bf, "Idle", 11, T.Highlight, F.Bold)
+    btxt.Position, btxt.Size = UDim2.fromOffset(26, 0), UDim2.new(1, -34, 1, 0)
+    Shell.Badge = { frame = bf, dot = bdot, text = btxt, running = false }
+
+    Kit.drag(header, function()
+        return { pos = holder.Position }
+    end, function(st, dx, dy)
+        holder.Position = UDim2.new(st.pos.X.Scale, st.pos.X.Offset + dx, st.pos.Y.Scale, st.pos.Y.Offset + dy)
+    end, function()
+        clampToScreen(holder, 6)
+    end)
+
+    -- tab bar --------------------------------------------------------------
+    local bar = new("Frame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = T.Surface1, BorderSizePixel = 0 }, panel)
+    new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = T.Outline, BorderSizePixel = 0 }, bar)
+    Kit.Scroll = nil
+    for i, name in ipairs(TAB_NAMES) do
+        local b = new("TextButton", {
+            Position = UDim2.fromScale((i - 1) / #TAB_NAMES, 0), Size = UDim2.fromScale(1 / #TAB_NAMES, 1), BackgroundTransparency = 1,
+            AutoButtonColor = false, Text = name, Font = F.Bold, TextSize = 13, TextColor3 = T.Muted, BorderSizePixel = 0,
+        }, bar)
+        Shell.TabBtns[name] = b
+        Kit.tap(b, function()
+            Shell.selectTab(name, false)
+        end)
+    end
+    Shell.Indicator = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5 / #TAB_NAMES, 0, 1, 0), Size = UDim2.fromOffset(30, 3),
+        BackgroundColor3 = T.Primary, BorderSizePixel = 0, ZIndex = 2,
+    }, bar)
+    corner(Shell.Indicator, R.FULL)
+
+    -- pages ----------------------------------------------------------------
+    local body = new("Frame", {
+        Position = UDim2.fromOffset(0, 106), Size = UDim2.new(1, 0, 1, -106), BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
+    }, panel)
+    for _, name in ipairs(TAB_NAMES) do
+        local page = Kit.page()
+        page.Parent = body
+        Shell.Pages[name] = page
+    end
+
+    -- floating toggle ------------------------------------------------------------
+    local pglow = new("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.3, 0), Size = UDim2.fromOffset(124, 58),
+        BackgroundColor3 = T.Primary, BackgroundTransparency = 0.95, BorderSizePixel = 0, Visible = false, ZIndex = 19,
+    }, gui)
+    corner(pglow, R.FULL)
+    local pill = new("TextButton", {
+        Name = "Toggle", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.3, 0), Size = UDim2.fromOffset(112, 46),
+        BackgroundColor3 = T.Surface1, AutoButtonColor = false, Text = "", Visible = false, ZIndex = 20, BorderSizePixel = 0,
+    }, gui)
+    corner(pill, R.FULL)
+    local pst = stroke(pill, T.OutlineHi, 1.5, 0)
+    local pdot = new("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 18, 0.5, 0), Size = UDim2.fromOffset(12, 12),
+        BackgroundColor3 = T.Primary, BorderSizePixel = 0, ZIndex = 21,
+    }, pill)
+    corner(pdot, R.FULL)
+    local plbl = text(pill, "AKI", 15, T.Text, F.Bold)
+    plbl.Position, plbl.Size, plbl.ZIndex = UDim2.fromOffset(40, 0), UDim2.new(1, -52, 1, 0), 21
+    Shell.Pill = { frame = pill, glow = pglow, stroke = pst, dot = pdot }
+    pill:GetPropertyChangedSignal("Position"):Connect(function()
+        pglow.Position = UDim2.new(pill.Position.X.Scale, pill.Position.X.Offset - 6, pill.Position.Y.Scale, pill.Position.Y.Offset)
+    end)
+    pill:GetPropertyChangedSignal("Visible"):Connect(function()
+        pglow.Visible = pill.Visible
+    end)
+    Kit.drag(pill, function()
+        return { pos = pill.Position }
+    end, function(st, dx, dy, moved)
+        if moved > 6 then
+            pill.Position = UDim2.new(st.pos.X.Scale, st.pos.X.Offset + dx, st.pos.Y.Scale, st.pos.Y.Offset + dy)
+        end
+    end, function(_, moved)
+        if moved <= 7 then
+            Shell.toggle()
+        else
+            clampToScreen(pill, 6)
+        end
+    end)
+
+    Kit.tap(mini, function()
+        Shell.setOpen(false)
+    end)
+
+    addConn(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(Shell.fit))
+    Shell.fit()
+    Shell.Built = true
+end
+
+
 
 -- ============================================================================
 -- [13] TAB PAGES
 -- ============================================================================
-local statusLabels = {}
+local Pages = {}
+local Home = { Status = {}, Chips = {} }
+local Pts = { Sel = nil, PageNo = 1, PAGE = 20, dyn = {}, cpRows = {}, listDirty = true, stateDirty = false, clearArmed = 0, Ed = {} }
 
--- ----------------------------------------------------------------- OBBY ------
-do
-    local page = TabPages["Obby"]
-    addSection(page, 1, "Status")
-    local c = card(page, 66, 2)
+UI.markListDirty = function()
+    Pts.listDirty = true
+end
+UI.markState = function()
+    Pts.stateDirty = true
+end
+
+local function grid(row, cellH)
+    local g = new("Frame", {
+        Position = UDim2.fromOffset(14, 12), Size = UDim2.new(1, -28, 1, -12), BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, row)
+    new("UIGridLayout", {
+        CellSize = UDim2.new(1 / 3, -6, 0, cellH), CellPadding = UDim2.fromOffset(9, 8), SortOrder = Enum.SortOrder.LayoutOrder,
+        HorizontalAlignment = Enum.HorizontalAlignment.Left, VerticalAlignment = Enum.VerticalAlignment.Top,
+    }, g)
+    return g
+end
+
+local function quickRescan()
+    if CP.Scanning then
+        State.Status = "Scan already running"
+        return
+    end
+    State.Status = "Rescanning..."
+    task.spawn(function()
+        rescanNow()
+        pcall(rebuildList)
+        UI.markState()
+        State.Status = "Scan done"
+    end)
+end
+
+-- ---------------------------------------------------------------- HOME ------------
+function Pages.Home(page)
+    -- status ---------------------------------------------------------------
+    local sc = Kit.card(page, "Status")
+    local sr = Kit.plain(sc, 100)
     for i, n in ipairs({ "Checkpoints", "Next target", "Status" }) do
-        local y = (i - 1) * 18
-        local l = label(c, n, 11, FR, P.Sub)
-        l.Position, l.Size = UDim2.fromOffset(0, y), UDim2.fromOffset(86, 16)
-        local v = label(c, "-", 11, FC, i == 3 and P.Glow or P.Text)
-        v.Position, v.Size, v.TextXAlignment = UDim2.fromOffset(88, y), UDim2.new(1, -88, 0, 16), Enum.TextXAlignment.Right
-        statusLabels[i] = v
+        local y = 8 + (i - 1) * 22
+        local l = text(sr, n, 12, T.Muted, F.Reg)
+        l.Position, l.Size = UDim2.fromOffset(14, y), UDim2.fromOffset(96, 20)
+        local v = text(sr, "-", 12, i == 3 and T.Highlight or T.Text, F.Med, XR)
+        v.Position, v.Size = UDim2.new(0, 110, 0, y), UDim2.new(1, -124, 0, 20)
+        Home.Status[i] = v
+    end
+    local track = new("Frame", { Position = UDim2.fromOffset(14, 84), Size = UDim2.new(1, -28, 0, 6), BackgroundColor3 = T.Control, BorderSizePixel = 0 }, sr)
+    corner(track, R.FULL)
+    Home.Fill = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.Primary, BorderSizePixel = 0 }, track)
+    corner(Home.Fill, R.FULL)
+
+    -- quick actions (moved here from Setup: one tap away) --------------------
+    local qc = Kit.card(page, "Quick Actions")
+    local qr = Kit.plain(qc, 2 * 44 + 8 + 24)
+    local g = grid(qr, 44)
+    local defs = {
+        { "TP Next", "filled", function()
+            runNext("tp")
+        end },
+        { "Fly Next", "filled", function()
+            runNext("fly")
+        end },
+        { "Stop", "tonal", stopAll },
+        { "Rescan", "outlined", quickRescan },
+        { "Reset", "outlined", function()
+            CP.Visited, CP.Tries = {}, {}
+            UI.markState()
+            State.Status = "Progress reset"
+        end },
+        { "Clear Skips", "outlined", function()
+            CP.Skipped = {}
+            UI.markState()
+            State.Status = "Skip list cleared"
+        end },
+    }
+    for i, d in ipairs(defs) do
+        local b = Kit.button(g, d[1], d[2], nil, 12)
+        b.LayoutOrder = i
+        Kit.tap(b, d[3])
     end
 
-    addSection(page, 3, "Teleport / Fly to Checkpoints")
-    addAction(page, 4, "TP to Next Stage", "Instantly to the next unvisited checkpoint", "TP", function()
-        runNext("tp")
+    -- live telemetry -----------------------------------------------------------
+    local tc = Kit.card(page, "Live Telemetry")
+    Kit.segmented(tc, nil, { "FPS", "Ping", "Speed" }, function()
+        return S.GraphMetric
+    end, function(v)
+        S.GraphMetric = v
+        Graph.Hi = Graph.Metrics[v].minHi
+        Graph.render()
     end)
-    addAction(page, 5, "Fly to Next Checkpoint", "Solid flight - climbs over / ghosts only if blocked", "FLY", function()
-        runNext("fly")
-    end)
-    addToggle(page, 6, "Auto TP All Stages", "Runs every checkpoint in order", function()
+    local gr = Kit.plain(tc, 46 + Graph.H + 14)
+    Graph.build(gr)
+    local cr = Kit.plain(tc, 3 * 30 + 2 * 8 + 24)
+    local cg = grid(cr, 30)
+    local chipDefs = {
+        { "Fly", function() return Fly.Active end },
+        { "Runner", function() return Runner.Busy end },
+        { "Speed", function() return S.SpeedOn end },
+        { "Jump", function() return S.JumpOn end },
+        { "Inf Jump", function() return S.InfJump end },
+        { "Bunny", function() return S.Bunny end },
+        { "Noclip", function() return S.Noclip end },
+        { "Fullbright", function() return S.Fullbright end },
+        { "Max FPS", function() return S.Perf end },
+    }
+    for i, d in ipairs(chipDefs) do
+        local f = new("Frame", { LayoutOrder = i, BackgroundColor3 = T.Surface2, BorderSizePixel = 0 }, cg)
+        corner(f, R.FULL)
+        local st = stroke(f, T.Outline, 1, 0)
+        local lb = text(f, d[1], 11, T.Muted, F.Bold, Enum.TextXAlignment.Center)
+        lb.Size = UDim2.fromScale(1, 1)
+        Home.Chips[i] = { get = d[2], frame = f, stroke = st, label = lb, on = false }
+    end
+
+    -- auto run -----------------------------------------------------------------
+    local ac = Kit.card(page, "Auto Run")
+    Kit.toggle(ac, "Auto TP All Stages", "Runs every checkpoint in order", function()
         return S.AutoTP
     end, function(v)
         if v then
@@ -2351,8 +3455,9 @@ do
         else
             stopAll()
         end
+        UI.syncAll()
     end)
-    addToggle(page, 7, "Auto Fly All Checkpoints", "Flies every checkpoint in order", function()
+    Kit.toggle(ac, "Auto Fly All Checkpoints", "Flies every checkpoint in order", function()
         return S.AutoFly
     end, function(v)
         if v then
@@ -2360,56 +3465,56 @@ do
         else
             stopAll()
         end
+        UI.syncAll()
     end)
-    addSlider(page, 8, "Delay Between Targets", 0, 5, 0.05, function(v)
+    Kit.slider(ac, "Delay Between Targets", 0, 5, 0.05, function(v)
         return string.format("%.2fs", v)
     end, function()
         return S.Delay
     end, function(v)
         S.Delay = v
     end)
-    addSlider(page, 9, "Fly Speed (all flying)", 10, 500, 5, function(v)
+    Kit.slider(ac, "Fly Speed (all flying)", 10, 500, 5, function(v)
         return string.format("%d st/s", v)
     end, function()
         return S.FlySpeed
     end, function(v)
         S.FlySpeed = v
     end)
-    addAction(page, 10, "Stop Everything", "Cancels TP / fly / route runs", "STOP", stopAll, P.Danger)
 
-    addSection(page, 11, "Auto Rescan")
-    addToggle(page, 12, "Auto Rescan When Done", "Rescans once every checkpoint is done", function()
-        return S.AutoRescan
+    -- flight -----------------------------------------------------------------------
+    local fc = Kit.card(page, "Flight")
+    Kit.toggle(fc, "Free Fly", "Joystick = move, camera = direction", function()
+        return S.FreeFly
     end, function(v)
-        S.AutoRescan = v
-        CP.DoneSince = nil
+        setFreeFly(v)
+        UI.syncAll()
     end)
-    addSlider(page, 13, "Rescan Delay", 3, 120, 1, function(v)
-        return string.format("%ds", v)
-    end, function()
-        return S.RescanDelay
+    Kit.toggle(fc, "Fly Noclip", "OFF = solid (bump into walls) - applies to all flying", function()
+        return S.FlyGhost
     end, function(v)
-        S.RescanDelay = v
-        CP.DoneSince = nil
+        S.FlyGhost = v
+        if Fly.Active then
+            Fly.applyNoclip()
+        end
+    end)
+    Kit.toggle(fc, "Damage Shield", "Ignore touch damage while flying (also touch triggers)", function()
+        return S.FlyGuard
+    end, function(v)
+        S.FlyGuard = v
+        if Fly.Active then
+            Fly.applyNoclip()
+        end
+    end)
+    Kit.toggle(fc, "Up / Down Buttons", "Show UP / DOWN pad while flying", function()
+        return S.FlyPad
+    end, function(v)
+        S.FlyPad = v
+        UI.refreshFlyPad()
     end)
 end
 
--- --------------------------------------------------------------- POINTS ------
-local PointsPage = TabPages["Points"]
-local pointsHeader, cpHeader, pagerLabel
-local Sel = nil          -- point being edited
-local PageNo, PAGE = 1, 20
-local dyn, cpRows = {}, {}
-local listDirty, stateDirty, clearArmed = true, false, 0
-local Ed = {}
-
-UI.markListDirty = function()
-    listDirty = true
-end
-UI.markState = function()
-    stateDirty = true
-end
-
+-- ---------------------------------------------------------------- POINTS ----------
 local function indexOf(p)
     for i, q in ipairs(Points) do
         if q == p then
@@ -2424,17 +3529,17 @@ local function trim(s)
 end
 
 local function loadEditor()
-    if Sel and not indexOf(Sel) then
-        Sel = nil
+    local Ed = Pts.Ed
+    if Pts.Sel and not indexOf(Pts.Sel) then
+        Pts.Sel = nil
     end
-    local p = Sel
+    local p = Pts.Sel
     Ed.title.Text = p and ("EDITING #" .. indexOf(p)) or "Press EDIT on a point to configure it"
     Ed.name.Text = p and p.Name or ""
     Ed.speed.Text = (p and p.Speed) and tostring(p.Speed) or ""
     Ed.delay.Text = (p and p.Delay) and tostring(p.Delay) or ""
     Ed.mode.Text = p and p.Mode or "TP"
     Ed.on.Text = (p and p.On == false) and "OFF" or "ON"
-    Ed.on.BackgroundColor3 = (p and p.On == false) and P.Off or P.Glow
 end
 
 local function edited()
@@ -2444,8 +3549,7 @@ local function edited()
 end
 
 local function pointSub(p)
-    local s = string.format("%.0f, %.0f, %.0f", p.Pos.X, p.Pos.Y, p.Pos.Z)
-    s = s .. "  |  " .. p.Mode
+    local s = string.format("%.0f, %.0f, %.0f", p.Pos.X, p.Pos.Y, p.Pos.Z) .. "  |  " .. p.Mode
     if p.Mode == "FLY" then
         s = s .. " " .. string.format("%g", p.Speed or S.FlySpeed)
     end
@@ -2456,94 +3560,101 @@ local function pointSub(p)
     return s
 end
 
-local function rebuildLists()
-    listDirty, stateDirty = false, false
-    for _, r in ipairs(dyn) do
+function Pts.rebuild()
+    Pts.listDirty, Pts.stateDirty = false, false
+    for _, r in ipairs(Pts.dyn) do
         r:Destroy()
     end
-    dyn, cpRows = {}, {}
-    pointsHeader.Text = "MY POINTS (" .. #Points .. ")"
+    Pts.dyn, Pts.cpRows = {}, {}
+    Pts.ptsTitle.Text = "Saved Points (" .. #Points .. ")"
+    local scrollKeep = Kit.Scroll
+    Kit.Scroll = Shell.Pages.Points
 
     for i, p in ipairs(Points) do
-        local row = addListRow(PointsPage, 100 + i, i .. ". " .. p.Name, pointSub(p), {
-            { "TP", P.Accent, function()
+        local row = Kit.listRow(Pts.ptsCard, 100 + i, i .. ". " .. p.Name, pointSub(p), {
+            { "TP", "filled", function()
                 runSingle("tp", p)
             end },
-            { "FLY", P.Glow, function()
+            { "FLY", "tonal", function()
                 runSingle("fly", p, p.Speed)
             end },
-            { "EDIT", P.Amber, function()
-                Sel = p
+            { "EDIT", "outlined", function()
+                Pts.Sel = p
                 loadEditor()
                 UI.markListDirty()
             end },
-        }, (p == Sel) and P.Glow or (p.On == false and P.Sub or P.Text))
-        dyn[#dyn + 1] = row
+        }, (p == Pts.Sel) and T.Highlight or (p.On == false and T.Muted or T.Text))
+        Pts.dyn[#Pts.dyn + 1] = row
     end
 
-    local pages = math.max(1, math.ceil(#CP.List / PAGE))
-    PageNo = math.clamp(PageNo, 1, pages)
-    pagerLabel.Text = "Page " .. PageNo .. "/" .. pages
-    for i = (PageNo - 1) * PAGE + 1, math.min(#CP.List, PageNo * PAGE) do
+    local pages = math.max(1, math.ceil(#CP.List / Pts.PAGE))
+    Pts.PageNo = math.clamp(Pts.PageNo, 1, pages)
+    Pts.pager.Text = "Page " .. Pts.PageNo .. "/" .. pages
+    for i = (Pts.PageNo - 1) * Pts.PAGE + 1, math.min(#CP.List, Pts.PageNo * Pts.PAGE) do
         local e = CP.List[i]
-        local row, t, s, btns = addListRow(PointsPage, 300 + i, i .. ". " .. e.Name, "", {
-            { "TP", P.Accent, function()
+        local row, t, s, btns = Kit.listRow(Pts.cpCard, 300 + i, i .. ". " .. e.Name, "", {
+            { "TP", "filled", function()
                 runSingle("tp", e)
             end },
-            { "FLY", P.Glow, function()
+            { "FLY", "tonal", function()
                 runSingle("fly", e)
             end },
-            { "SKIP", P.Amber, function()
+            { "SKIP", "outlined", function()
                 CP.Skipped[e.Sig] = (not CP.Skipped[e.Sig]) or nil
                 UI.markState()
             end },
         })
-        dyn[#dyn + 1] = row
-        cpRows[#cpRows + 1] = { e = e, title = t, sub = s, skip = btns[3] }
+        Pts.dyn[#Pts.dyn + 1] = row
+        Pts.cpRows[#Pts.cpRows + 1] = { e = e, title = t, sub = s, skip = btns[3] }
     end
+    Kit.Scroll = scrollKeep
     UI.markState()
 end
 
-local function refreshStates()
-    stateDirty = false
+function Pts.refresh()
+    Pts.stateDirty = false
     local total, done = countProgress()
-    cpHeader.Text = "DETECTED CHECKPOINTS (" .. done .. "/" .. total .. ")"
-    for _, r in ipairs(cpRows) do
+    Pts.cpTitle.Text = "Detected Checkpoints (" .. done .. "/" .. total .. ")"
+    for _, r in ipairs(Pts.cpRows) do
         local e = r.e
         local sk, vis = CP.Skipped[e.Sig], CP.Visited[e.Sig]
         r.sub.Text = (e.Num and ("#" .. e.Num .. "  ") or "") .. (sk and "skipped" or (vis and "done" or "pending"))
-        r.title.TextColor3 = sk and P.Sub or (vis and P.Glow or P.Text)
+        r.title.TextColor3 = sk and T.Muted or (vis and T.Highlight or T.Text)
         r.skip.Text = sk and "USE" or "SKIP"
     end
 end
 
-do
-    local page = PointsPage
-    local _, l1 = addSection(page, 1, "My Points")
-    pointsHeader = l1
-    addInput(page, 2, "Point name (optional)", "ADD HERE", function(box)
+function Pages.Points(page)
+    local Ed = Pts.Ed
+    local mc = Kit.card(page, "Route")
+    local ir = Kit.plain(mc, 62)
+    local nameBox = Kit.textbox(ir, "Point name (optional)")
+    nameBox.Position, nameBox.Size = UDim2.fromOffset(14, 11), UDim2.new(1, -132, 0, 40)
+    local addBtn = Kit.button(ir, "ADD HERE", "filled", UDim2.fromOffset(94, 40), 12)
+    addBtn.AnchorPoint, addBtn.Position = Vector2.new(1, 0), UDim2.new(1, -14, 0, 11)
+    Kit.tap(addBtn, function()
         local _, root = getChar()
         if not root then
             State.Status = "Character not ready"
             return
         end
-        local txt = trim(box.Text)
+        local txt = trim(nameBox.Text)
         if txt == "" then
             txt = "Point " .. (#Points + 1)
         end
         Points[#Points + 1] = newPoint(string.sub(txt, 1, 28), root.Position)
-        Sel = Points[#Points]
-        box.Text = ""
+        Pts.Sel = Points[#Points]
+        nameBox.Text = ""
         loadEditor()
         scheduleSave()
         UI.markListDirty()
     end)
-    addSegment(page, 3, "Route Mode", { "AUTO", "TP", "FLY" }, function()
+    Kit.segmented(mc, "Route Mode", { "AUTO", "TP", "FLY" }, function()
         return S.RouteMode
     end, function(v)
         S.RouteMode = v
     end)
-    addToggle(page, 4, "Run Route", "Visits all ON points in list order", function()
+    Kit.toggle(mc, "Run Route", "Visits all ON points in list order", function()
         return S.RouteRun
     end, function(v)
         if v then
@@ -2551,139 +3662,143 @@ do
         else
             stopAll()
         end
+        UI.syncAll()
     end)
-    addToggle(page, 5, "Loop Route", nil, function()
+    Kit.toggle(mc, "Loop Route", nil, function()
         return S.RouteLoop
     end, function(v)
         S.RouteLoop = v
     end)
-    addAction(page, 6, "Clear All Points", "Tap twice to confirm", "CLEAR", function(btn)
-        if os.clock() - clearArmed < 2.5 then
-            Points, Sel, clearArmed = {}, nil, 0
+    Kit.action(mc, "Clear All Points", "Tap twice to confirm", "CLEAR", "tonal", function(btn)
+        if os.clock() - Pts.clearArmed < 2.5 then
+            Points, Pts.Sel, Pts.clearArmed = {}, nil, 0
             btn.Text = "CLEAR"
             loadEditor()
             scheduleSave()
             UI.markListDirty()
         else
-            clearArmed = os.clock()
+            Pts.clearArmed = os.clock()
             btn.Text = "SURE?"
             task.delay(2.5, function()
-                if btn.Parent and os.clock() - clearArmed >= 2.4 then
+                if btn.Parent and os.clock() - Pts.clearArmed >= 2.4 then
                     btn.Text = "CLEAR"
                 end
             end)
         end
-    end, P.Danger)
-    local _, l = addSection(page, 7, "Point Editor")
-    l.Text = "POINT EDITOR  (blank speed / delay = global)"
+    end)
 
-    -- editor card ---------------------------------------------------------------
-    local c = card(page, 132, 8)
-    Ed.title = label(c, "", 10.5, FB, P.Glow)
-    Ed.title.Size = UDim2.new(1, 0, 0, 14)
-    Ed.name = textbox(c, "Point name")
-    Ed.name.Position, Ed.name.Size = UDim2.fromOffset(0, 18), UDim2.new(1, 0, 0, 24)
-    local ls = label(c, "Speed", 10.5, FR, P.Sub)
-    ls.Position, ls.Size = UDim2.fromOffset(0, 48), UDim2.fromOffset(38, 24)
-    Ed.speed = textbox(c, "default")
-    Ed.speed.Position, Ed.speed.Size = UDim2.fromOffset(38, 48), UDim2.new(0.5, -44, 0, 24)
-    local ld = label(c, "Delay", 10.5, FR, P.Sub)
-    ld.Position, ld.Size = UDim2.new(0.5, 0, 0, 48), UDim2.fromOffset(38, 24)
-    Ed.delay = textbox(c, "default")
-    Ed.delay.Position, Ed.delay.Size = UDim2.new(0.5, 38, 0, 48), UDim2.new(0.5, -38, 0, 24)
-    local hint = label(c, "Speed = studs/s (FLY only)   Delay = seconds after arriving", 9, FR, P.Sub)
-    hint.Position, hint.Size = UDim2.fromOffset(0, 76), UDim2.new(1, 0, 0, 12)
-    local br = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 94), Size = UDim2.new(1, 0, 0, 24) }, c)
-    mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, br)
-    local function eb(text, accent, order, fn)
-        local b = pill(br, text, 44, 24, accent)
+    -- editor ---------------------------------------------------------------------
+    local ec = Kit.card(page, "Point Editor")
+    local er = Kit.plain(ec, 164)
+    Ed.title = text(er, "", 12, T.Highlight, F.Bold)
+    Ed.title.Position, Ed.title.Size = UDim2.fromOffset(14, 8), UDim2.new(1, -28, 0, 18)
+    Ed.name = Kit.textbox(er, "Point name")
+    Ed.name.Position, Ed.name.Size = UDim2.fromOffset(14, 30), UDim2.new(1, -28, 0, 36)
+    local ls = text(er, "Speed", 12, T.Muted, F.Reg)
+    ls.Position, ls.Size = UDim2.fromOffset(14, 74), UDim2.fromOffset(44, 34)
+    Ed.speed = Kit.textbox(er, "default")
+    Ed.speed.Position, Ed.speed.Size = UDim2.fromOffset(58, 74), UDim2.new(0.5, -66, 0, 34)
+    local ld = text(er, "Delay", 12, T.Muted, F.Reg)
+    ld.Position, ld.Size = UDim2.new(0.5, 8, 0, 74), UDim2.fromOffset(44, 34)
+    Ed.delay = Kit.textbox(er, "default")
+    Ed.delay.Position, Ed.delay.Size = UDim2.new(0.5, 52, 0, 74), UDim2.new(0.5, -66, 0, 34)
+    local br = new("Frame", { Position = UDim2.fromOffset(14, 118), Size = UDim2.new(1, -28, 0, 38), BackgroundTransparency = 1 }, er)
+    new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, br)
+    local function eb(label, variant, order, fn)
+        local b = Kit.button(br, label, variant, UDim2.new(1 / 6, -5, 1, 0), 11)
         b.LayoutOrder = order
-        tap(b, page, function()
-            if Sel and indexOf(Sel) then
-                fn(Sel)
+        Kit.tap(b, function()
+            if Pts.Sel and indexOf(Pts.Sel) then
+                fn(Pts.Sel)
             end
         end)
         return b
     end
-    Ed.mode = eb("TP", P.Accent, 1, function(p)
+    Ed.mode = eb("TP", "tonal", 1, function(p)
         p.Mode = (p.Mode == "TP") and "FLY" or "TP"
         edited()
     end)
-    Ed.on = eb("ON", P.Glow, 2, function(p)
+    Ed.on = eb("ON", "filled", 2, function(p)
         p.On = (p.On == false)
         edited()
     end)
-    eb("UP", P.Soft, 3, function(p)
+    eb("UP", "outlined", 3, function(p)
         local i = indexOf(p)
         if i > 1 then
             Points[i], Points[i - 1] = Points[i - 1], Points[i]
             edited()
         end
     end)
-    eb("DN", P.Soft, 4, function(p)
+    eb("DN", "outlined", 4, function(p)
         local i = indexOf(p)
         if i < #Points then
             Points[i], Points[i + 1] = Points[i + 1], Points[i]
             edited()
         end
     end)
-    eb("SET", P.Amber, 5, function(p)
+    eb("SET", "outlined", 5, function(p)
         local _, root = getChar()
         if root then
             p.Pos = root.Position
             edited()
         end
     end)
-    eb("DEL", P.Danger, 6, function(p)
+    eb("DEL", "tonal", 6, function(p)
         table.remove(Points, indexOf(p))
-        Sel = nil
+        Pts.Sel = nil
         edited()
     end)
+    local hint = text(ec, "Blank speed / delay = global.  Speed = studs/s (FLY only), Delay = seconds after arriving.", 11, T.Muted, F.Reg)
+    hint.Size, hint.TextWrapped, hint.TextTruncate, hint.LayoutOrder = UDim2.new(1, 0, 0, 36), true, Enum.TextTruncate.None, nextOrder(ec)
+    hint.TextYAlignment = Enum.TextYAlignment.Top
+    pad(hint, 14, 4, 14, 0)
+
     Ed.name.FocusLost:Connect(function()
         local txt = trim(Ed.name.Text)
-        if Sel and txt ~= "" then
-            Sel.Name = string.sub(txt, 1, 28)
+        if Pts.Sel and txt ~= "" then
+            Pts.Sel.Name = string.sub(txt, 1, 28)
         end
         edited()
     end)
     Ed.speed.FocusLost:Connect(function()
-        if Sel then
+        if Pts.Sel then
             local txt = trim(Ed.speed.Text)
             local v = tonumber(txt)
             if txt == "" then
-                Sel.Speed = nil
+                Pts.Sel.Speed = nil
             elseif v then
-                Sel.Speed = math.clamp(v, 5, 1000)
+                Pts.Sel.Speed = math.clamp(v, 5, 1000)
             end
         end
         edited()
     end)
     Ed.delay.FocusLost:Connect(function()
-        if Sel then
+        if Pts.Sel then
             local txt = trim(Ed.delay.Text)
             local v = tonumber(txt)
             if txt == "" then
-                Sel.Delay = nil
+                Pts.Sel.Delay = nil
             elseif v then
-                Sel.Delay = math.clamp(v, 0, 120)
+                Pts.Sel.Delay = math.clamp(v, 0, 120)
             end
         end
         edited()
     end)
     loadEditor()
 
-    -- detected checkpoints ---------------------------------------------------------
-    local _, l2 = addSection(page, 299, "Detected Checkpoints")
-    cpHeader = l2
-    local pr = card(page, 36, 300)
-    pagerLabel = label(pr, "Page 1/1", 11, FC, P.Text)
-    pagerLabel.AnchorPoint, pagerLabel.Position, pagerLabel.Size = Vector2.new(0, 0.5), UDim2.new(0, 0, 0.5, 0), UDim2.new(1, -130, 0, 16)
-    local function pg(text, x, w, accent, fn)
-        local b = pill(pr, text, w, 24, accent)
+    -- lists ------------------------------------------------------------------------
+    Pts.ptsCard, Pts.ptsTitle = Kit.card(page, "Saved Points (0)")
+    Pts.cpCard, Pts.cpTitle = Kit.card(page, "Detected Checkpoints")
+    local pr = Kit.plain(Pts.cpCard, 56)
+    pr.LayoutOrder = 1
+    Pts.pager = text(pr, "Page 1/1", 13, T.Text, F.Med)
+    Pts.pager.Position, Pts.pager.Size = UDim2.fromOffset(14, 0), UDim2.new(1, -200, 1, 0)
+    local function pg(label, x, w, variant, fn)
+        local b = Kit.button(pr, label, variant, UDim2.fromOffset(w, 36), 12)
         b.AnchorPoint, b.Position = Vector2.new(1, 0.5), UDim2.new(1, -x, 0.5, 0)
-        tap(b, page, fn)
+        Kit.tap(b, fn)
     end
-    pg("IMPORT", 0, 56, P.Glow, function()
+    pg("IMPORT", 14, 80, "filled", function()
         local _, root, hum = getChar()
         if not root then
             State.Status = "Character not ready"
@@ -2707,134 +3822,124 @@ do
         scheduleSave()
         UI.markListDirty()
     end)
-    pg(">", 60, 28, P.Soft, function()
-        PageNo = PageNo + 1
+    pg(">", 100, 40, "outlined", function()
+        Pts.PageNo = Pts.PageNo + 1
         UI.markListDirty()
     end)
-    pg("<", 92, 28, P.Soft, function()
-        PageNo = math.max(1, PageNo - 1)
+    pg("<", 146, 40, "outlined", function()
+        Pts.PageNo = math.max(1, Pts.PageNo - 1)
         UI.markListDirty()
     end)
 end
 
--- ---------------------------------------------------------------- UTILS ------
-do
-    local page = TabPages["Utils"]
-    addSection(page, 1, "Free Fly")
-    addToggle(page, 2, "Fly", "Joystick = move, camera = direction", function()
-        return S.FreeFly
-    end, setFreeFly)
-    addSlider(page, 3, "Fly Speed (all flying)", 10, 500, 5, function(v)
-        return string.format("%d st/s", v)
-    end, function()
-        return S.FlySpeed
-    end, function(v)
-        S.FlySpeed = v
-    end)
-    addToggle(page, 4, "Fly Noclip", "OFF = solid (bump into walls) - applies to all flying", function()
-        return S.FlyGhost
-    end, function(v)
-        S.FlyGhost = v
-        if Fly.Active then
-            Fly.applyNoclip()
-        end
-    end)
-    addToggle(page, 5, "Damage Shield", "Ignore touch damage while flying (also touch triggers)", function()
-        return S.FlyGuard
-    end, function(v)
-        S.FlyGuard = v
-        if Fly.Active then
-            Fly.applyNoclip()
-        end
-    end)
-    addToggle(page, 6, "Up / Down Buttons", "Show UP / DOWN pad while flying", function()
-        return S.FlyPad
-    end, function(v)
-        S.FlyPad = v
-        UI.refreshFlyPad()
-    end)
-
-    addSection(page, 10, "Movement")
-    addToggle(page, 11, "Speed Boost", nil, function()
+-- ---------------------------------------------------------------- UTILS -----------
+-- Exactly the features of the Aim & ESP "Move" tab (no TP Blind, no God Mode).
+function Pages.Utils(page)
+    local sc = Kit.card(page, "Speed")
+    Kit.toggle(sc, "Speed Boost", nil, function()
         return S.SpeedOn
     end, function(v)
-        S.SpeedOn = v
+        Util.applySpeed(v)
     end)
-    addSlider(page, 12, "Walk Speed", 16, 200, 2, function(v)
-        return string.format("%d", v)
+    Kit.segmented(sc, "Method", { "Hybrid", { Value = "WalkSpeed", Label = "Walk" }, "CFrame" }, function()
+        return S.SpeedMethod
+    end, function(v)
+        S.SpeedMethod = v
+        Util.applySpeed(S.SpeedOn)
+    end)
+    Kit.slider(sc, "Speed", 16, 150, 1, function(v)
+        return string.format("%d st/s", math.round(v))
     end, function()
         return S.WalkSpeed
     end, function(v)
-        S.WalkSpeed = v
+        S.WalkSpeed = math.round(v)
     end)
-    addToggle(page, 13, "Jump Height", nil, function()
+
+    local jc = Kit.card(page, "Jump")
+    Kit.toggle(jc, "Jump Boost", nil, function()
         return S.JumpOn
     end, function(v)
-        S.JumpOn = v
+        Util.applyJump(v)
     end)
-    addSlider(page, 14, "Jump Studs", 7, 120, 1, function(v)
-        return string.format("%d", v)
+    Kit.slider(jc, "Jump Height", 7, 120, 1, function(v)
+        return string.format("%d st", math.round(v))
     end, function()
         return S.JumpHeight
     end, function(v)
-        S.JumpHeight = v
+        S.JumpHeight = math.round(v)
+        if S.JumpOn then
+            Util.applyJump(true)
+        end
     end)
-    addToggle(page, 15, "Infinite Jump", "Jump again in mid-air", function()
+    Kit.toggle(jc, "Infinite Jump", nil, function()
         return S.InfJump
     end, function(v)
         S.InfJump = v
     end)
-    addToggle(page, 16, "Bunny Hop", "Auto-jump while moving on ground", function()
+    Kit.toggle(jc, "Bunny Hop", "Auto-hop with carried momentum", function()
         return S.Bunny
     end, function(v)
-        S.Bunny = v
+        Util.applyBunny(v)
     end)
-    addToggle(page, 17, "Noclip", "Walk through walls", function()
+
+    local wc = Kit.card(page, "World")
+    Kit.toggle(wc, "Noclip", "Pass through walls", function()
         return S.Noclip
     end, function(v)
-        S.Noclip = v
-        Noclip.set("util", v, true, false)
+        Util.applyNoclip(v)
     end)
-
-    addSection(page, 20, "Visual")
-    addToggle(page, 21, "Fullbright", "Bright, shadow-free lighting", function()
+    Kit.toggle(wc, "Fullbright", "Clears fog & shadows locally", function()
         return S.Fullbright
-    end, Fullbright.set)
+    end, function(v)
+        Fullbright.set(v)
+    end)
+    Kit.action(wc, "Unstick Character", "Fixes a frozen / dead-on-ground character", "UNSTICK", "tonal", function()
+        if Util.unstick() then
+            State.Status = "Character unstuck"
+        else
+            State.Status = "No character found"
+        end
+    end, 104)
 end
 
--- ------------------------------------------------------------------ FPS ------
-do
-    local page = TabPages["FPS"]
-    addSection(page, 1, "Performance Mode")
-    addToggle(page, 2, "Max FPS Mode", "Low quality, no shadows/effects/particles", function()
+-- ---------------------------------------------------------------- FPS -------------
+function Pages.FPS(page)
+    local pc = Kit.card(page, "Performance Mode")
+    Kit.toggle(pc, "Max FPS Mode", "Low quality, no shadows / effects / particles", function()
         return S.Perf
-    end, Perf.set)
-    addToggle(page, 3, "Hide Textures & Decals", "Applies the next time Max FPS is enabled", function()
+    end, function(v)
+        Perf.set(v)
+    end)
+    Kit.toggle(pc, "Hide Textures & Decals", "Applies the next time Max FPS is enabled", function()
         return S.PerfTextures
     end, function(v)
         S.PerfTextures = v
     end)
-    addToggle(page, 4, "Hide Other Players", "Big FPS gain on full servers", function()
+    Kit.toggle(pc, "Hide Other Players", "Big FPS gain on full servers", function()
         return S.PerfPlayers
-    end, Perf.hidePlayers)
-    addToggle(page, 5, "Unlock FPS Cap", type(setfpscap) == "function" and "Removes the 60 FPS limit" or "Not supported by this executor", function()
+    end, function(v)
+        Perf.hidePlayers(v)
+    end)
+    Kit.toggle(pc, "Unlock FPS Cap", type(setfpscap) == "function" and "Removes the 60 FPS limit" or "Not supported by this executor", function()
         return S.FpsUnlock
-    end, Perf.fpsUnlock)
-    addSection(page, 10, "Monitor")
-    addToggle(page, 11, "FPS / Ping HUD", "Small live readout", function()
+    end, function(v)
+        Perf.fpsUnlock(v)
+    end)
+
+    local mc = Kit.card(page, "Monitor")
+    Kit.toggle(mc, "FPS / Ping HUD", "Small live readout on screen", function()
         return S.Stats
     end, function(v)
         S.Stats = v
-        Stat.acc, Stat.frames = 0, 0
         UI.refreshHud()
     end)
-    addToggle(page, 12, "Lock HUD Position", "Off = drag the HUD anywhere", function()
+    Kit.toggle(mc, "Lock HUD Position", "Off = drag the HUD anywhere", function()
         return S.StatsLocked
     end, function(v)
         S.StatsLocked = v
         UI.refreshHud()
     end)
-    addSlider(page, 13, "HUD Size", 0.6, 2.5, 0.1, function(v)
+    Kit.slider(mc, "HUD Size", 0.6, 2.5, 0.1, function(v)
         return string.format("x%.1f", v)
     end, function()
         return S.StatsScale
@@ -2842,97 +3947,118 @@ do
         S.StatsScale = v
         UI.refreshHud()
     end)
-    addAction(page, 14, "Reset HUD Position", nil, "RESET", function()
+    Kit.action(mc, "Reset HUD Position", nil, "RESET", "outlined", function()
         S.StatsPosX, S.StatsPosY = 0.5, 0.012
         UI.refreshHud()
         scheduleSave()
-    end, P.Amber)
+    end)
 end
 
--- ---------------------------------------------------------------- SETUP ------
-do
-    local page = TabPages["Setup"]
-    addSection(page, 1, "Registration")
-    addSlider(page, 2, "Checkpoint Dwell", 0.05, 2, 0.05, function(v)
+-- ---------------------------------------------------------------- SETUP -----------
+local requestUnload -- assigned in [15]
+
+function Pages.Setup(page)
+    local rc = Kit.card(page, "Registration")
+    Kit.slider(rc, "Checkpoint Dwell", 0.05, 2, 0.05, function(v)
         return string.format("%.2fs", v)
     end, function()
         return S.Dwell
     end, function(v)
         S.Dwell = v
     end)
-    addToggle(page, 3, "Force Touch Signal", "Fires touch events when available", function()
+    Kit.toggle(rc, "Force Touch Signal", "Fires touch events when available", function()
         return S.ForceTouch
     end, function(v)
         S.ForceTouch = v
     end)
-    addSection(page, 10, "Checkpoint Scanner")
-    addAction(page, 11, "Rescan Workspace", "Looks for checkpoints again", "RESCAN", function()
-        State.Status = "Rescanning..."
-        task.spawn(function()
-            rescanNow()
-            pcall(rebuildList)
-            State.Status = "Scan done"
-        end)
+
+    local sc = Kit.card(page, "Checkpoint Scanner")
+    Kit.toggle(sc, "Auto Rescan When Done", "Rescans once every checkpoint is done", function()
+        return S.AutoRescan
+    end, function(v)
+        S.AutoRescan = v
+        CP.DoneSince = nil
     end)
-    addAction(page, 12, "Reset Progress", "Start from the first checkpoint again", "RESET", function()
-        CP.Visited, CP.Tries = {}, {}
-        UI.markState()
-        State.Status = "Progress reset"
-    end, P.Amber)
-    addAction(page, 13, "Clear Skip List", nil, "CLEAR", function()
-        CP.Skipped = {}
-        UI.markState()
-    end, P.Amber)
+    Kit.slider(sc, "Rescan Delay", 3, 120, 1, function(v)
+        return string.format("%ds", v)
+    end, function()
+        return S.RescanDelay
+    end, function(v)
+        S.RescanDelay = v
+        CP.DoneSince = nil
+    end)
+
+    local uc = Kit.card(page, "Script")
+    Kit.action(uc, "Unload Script", "Restores everything and removes the UI", "UNLOAD", "tonal", function()
+        requestUnload()
+    end, 100)
 end
 
 -- ============================================================================
--- [14] FLOATING PILL, FLY PAD, STATS HUD
+-- [14] FLOATING WIDGETS: STATS HUD, FLY PAD, FLY KEYS
 -- ============================================================================
-local function setPanelVisible(v)
-    MainCard.Visible = v
-    if v then
-        clampPanel()
-        UI.markListDirty()
-    end
+local Hud = {}
+
+function Hud.build()
+    local gui = new("ScreenGui", {
+        Name = "TEAM_AKI_OBBY_Hud", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1001,
+    }, nil)
+    mountGui(gui)
+    Hud.Gui = gui
+    local lbl = new("TextLabel", {
+        Name = "StatsHud", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(S.StatsPosX, S.StatsPosY), Size = UDim2.fromOffset(150, 28),
+        Font = F.Mono, Text = "FPS 60 | 0ms", TextSize = 12, TextColor3 = T.Highlight, Visible = false, Active = false, ZIndex = 20,
+        BackgroundColor3 = T.Surface1, BackgroundTransparency = 0.08, BorderSizePixel = 0,
+    }, gui)
+    corner(lbl, R.FULL)
+    Hud.Stroke = stroke(lbl, T.Primary, 1.2, 0.55)
+    Hud.Scale = new("UIScale", { Scale = S.StatsScale }, lbl)
+    Hud.Label = lbl
+    Kit.drag(lbl, function()
+        if S.StatsLocked then
+            return nil
+        end
+        return { x = S.StatsPosX, y = S.StatsPosY }
+    end, function(st, dx, dy)
+        local vp = gui.AbsoluteSize
+        S.StatsPosX = math.clamp(st.x + dx / math.max(vp.X, 1), 0.03, 0.97)
+        S.StatsPosY = math.clamp(st.y + dy / math.max(vp.Y, 1), 0, 0.96)
+        lbl.Position = UDim2.fromScale(S.StatsPosX, S.StatsPosY)
+    end, scheduleSave)
 end
 
-local Pill = mk("TextButton", {
-    Name = "TEAM_AKI_OBBY_Pill", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.22, 0), Size = UDim2.fromOffset(160, 30),
-    Font = FB, Text = PANEL_NAME, TextSize = 10.5, TextColor3 = P.Text, AutoButtonColor = false, Visible = false, ZIndex = 20,
-    BackgroundColor3 = P.Base, BackgroundTransparency = 0.3, BorderSizePixel = 0,
-}, MainGui)
-corner(Pill, -1)
-stroke(Pill, 1.4, 0.3, P.Glow)
-
-makeDrag(Pill, function()
-    return { pos = Pill.Position }
-end, function(st, dx, dy, moved)
-    if moved > 6 then
-        local s = math.max(RootScale.Scale, 0.5)
-        Pill.Position = UDim2.new(st.pos.X.Scale, st.pos.X.Offset + dx / s, st.pos.Y.Scale, st.pos.Y.Offset + dy / s)
+UI.refreshHud = function()
+    local lbl = Hud.Label
+    if not lbl or not lbl.Parent then
+        return
     end
-end, function(_, moved)
-    if moved <= 7 then
-        setPanelVisible(not MainCard.Visible)
-    end
-end)
-tap(UI.MinimizeBtn, nil, function()
-    setPanelVisible(false)
-end)
+    S.StatsScale = math.clamp(S.StatsScale, 0.6, 2.5)
+    lbl.Visible = S.Stats and not State.Unloaded
+    lbl.Active = S.Stats and not S.StatsLocked
+    lbl.Position = UDim2.fromScale(S.StatsPosX, S.StatsPosY)
+    Hud.Scale.Scale = S.StatsScale
+    Hud.Stroke.Color = S.StatsLocked and T.Primary or T.Highlight
+    Hud.Stroke.Transparency = S.StatsLocked and 0.55 or 0
+    lbl.TextColor3 = S.StatsLocked and T.Highlight or T.Text
+    lbl.Text = "FPS " .. Stat.fps .. " | " .. Stat.ping .. "ms"
+end
 
--- Up / Down pad for free fly
-local FlyPad = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(54, 98), Visible = false, ZIndex = 20 }, MainGui)
-do
+local FlyPad = {}
+
+function FlyPad.build()
+    local frame = new("Frame", {
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16, 0.5, 0),
+        Size = UDim2.fromOffset(60, 128), Visible = false, ZIndex = 20,
+    }, Hud.Gui)
+    FlyPad.Frame = frame
     local held = {}
-    for _, def in ipairs({ { "UP", 0, "Up" }, { "DOWN", 52, "Down" } }) do
-        local b = mk("TextButton", {
-            Position = UDim2.fromOffset(0, def[2]), Size = UDim2.fromOffset(54, 46), Font = FB, Text = def[1], TextSize = 12, TextColor3 = P.Text,
-            AutoButtonColor = false, BackgroundColor3 = P.Base, BackgroundTransparency = 0.3, BorderSizePixel = 0,
-        }, FlyPad)
-        corner(b, 14)
-        stroke(b, 1.1, 0.4)
+    for _, def in ipairs({ { "UP", 0, "Up" }, { "DOWN", 68, "Down" } }) do
+        local b = Kit.button(frame, def[1], "tonal", UDim2.fromOffset(60, 60), 12)
+        b.Position = UDim2.fromOffset(0, def[2])
+        b.ZIndex = 21
+        corner(b, R.FULL)
         b.InputBegan:Connect(function(input)
-            if isPointer(input) then
+            if isPointer(input) and input.UserInputState == Enum.UserInputState.Begin then
                 held[def[3]] = input
                 Fly[def[3]] = true
             end
@@ -2940,15 +4066,18 @@ do
     end
     addConn(UIS.InputEnded:Connect(function(input)
         for key, tr in pairs(held) do
-            if tr == input or not isActive(tr.UserInputState) then
+            if tr == input or not isLive(tr.UserInputState) then
                 held[key] = nil
                 Fly[key] = false
             end
         end
     end))
 end
+
 UI.refreshFlyPad = function()
-    FlyPad.Visible = S.FreeFly and S.FlyPad and not State.Unloaded
+    if FlyPad.Frame and FlyPad.Frame.Parent then
+        FlyPad.Frame.Visible = S.FreeFly and S.FlyPad and not State.Unloaded
+    end
 end
 
 -- PC keys: Space = up, Shift / Ctrl = down
@@ -2969,48 +4098,138 @@ addConn(UIS.InputEnded:Connect(function(input)
     flyKey(input, false)
 end))
 
--- stats HUD (own ScreenGui so it is independent of the panel scale)
-local HudGui = mk("ScreenGui", { Name = "TEAM_AKI_OBBY_Hud", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1001 })
-mountGui(HudGui)
-local StatsHud = mk("TextLabel", {
-    Name = "StatsHud", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(S.StatsPosX, S.StatsPosY), Size = UDim2.fromOffset(150, 22),
-    Font = FC, Text = "FPS 60 | 0ms", TextSize = 11.5, TextColor3 = P.Glow, Visible = false, Active = false, ZIndex = 20,
-    BackgroundColor3 = P.Base, BackgroundTransparency = 0.35, BorderSizePixel = 0,
-}, HudGui)
-corner(StatsHud, -1)
-local HudStroke = stroke(StatsHud, 1.1, 0.5)
-local HudScale = mk("UIScale", { Scale = S.StatsScale }, StatsHud)
 
-UI.refreshHud = function()
-    S.StatsScale = math.clamp(S.StatsScale, 0.6, 2.5)
-    StatsHud.Visible = S.Stats
-    StatsHud.Active = S.Stats and not S.StatsLocked
-    StatsHud.Position = UDim2.fromScale(S.StatsPosX, S.StatsPosY)
-    HudScale.Scale = S.StatsScale
-    HudStroke.Color = S.StatsLocked and P.Edge or P.Amber
-    HudStroke.Transparency = S.StatsLocked and 0.5 or 0.05
-    StatsHud.TextColor3 = S.StatsLocked and P.Glow or P.Amber
-    StatsHud.Text = "FPS " .. Stat.fps .. " | " .. Stat.ping .. "ms"
+
+-- ============================================================================
+-- [15] TELEMETRY, MASTER LOOP, UNLOAD, LOADER & STARTUP
+-- ============================================================================
+Shell.onTab = function(name)
+    if name == "Points" then
+        Pts.listDirty, Pts.stateDirty = true, true
+    elseif name == "Home" then
+        Graph.render()
+    end
+end
+Shell.onShown = function()
+    Pts.listDirty, Pts.stateDirty = true, true
+    Graph.render()
 end
 
-makeDrag(StatsHud, function()
-    if S.StatsLocked then
-        return nil
+-- one real sample per tick: FPS (measured), Ping (Roblox stats), Speed (character velocity)
+local Tel = { pingT = 0, flip = false }
+local function sampleTelemetry(win)
+    local fps = Stat.frames / math.max(Stat.acc, 1e-3)
+    Stat.acc, Stat.frames = 0, 0
+    Stat.fps = math.floor(fps + 0.5)
+    Tel.pingT = Tel.pingT + win
+    if StatsService and Tel.pingT >= 0.5 then
+        Tel.pingT = 0
+        pcall(function()
+            Stat.ping = math.floor(StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+        end)
     end
-    return { x = S.StatsPosX, y = S.StatsPosY }
-end, function(st, dx, dy)
-    local cam = Workspace.CurrentCamera
-    if cam then
-        local vp = cam.ViewportSize
-        S.StatsPosX = math.clamp(st.x + dx / math.max(vp.X, 1), 0.03, 0.97)
-        S.StatsPosY = math.clamp(st.y + dy / math.max(vp.Y, 1), 0, 0.96)
-        StatsHud.Position = UDim2.fromScale(S.StatsPosX, S.StatsPosY)
+    local spd = 0
+    local _, root = getChar()
+    if root then
+        local v = root.AssemblyLinearVelocity
+        spd = Vector3.new(v.X, 0, v.Z).Magnitude
     end
-end, scheduleSave)
+    Graph.push("FPS", fps)
+    Graph.push("Ping", Stat.ping)
+    Graph.push("Speed", spd)
+end
 
--- ============================================================================
--- [15] UNLOAD, LOADER, MASTER LOOP & STARTUP
--- ============================================================================
+local function updateHome()
+    local total, done = countProgress()
+    Home.Status[1].Text = total .. " found, " .. done .. " done"
+    local e = nextEntry()
+    Home.Status[2].Text = e and (e.Name .. (e.Num and (" #" .. e.Num) or "")) or "none"
+    Home.Status[3].Text = State.Status or "Idle"
+    local ratio = total > 0 and (done / total) or 0
+    if ratio ~= Home.LastRatio then
+        Home.LastRatio = ratio
+        Anim.to(Home.Fill, { Size = UDim2.fromScale(ratio, 1) }, 0.3, nil, nil, "w")
+    end
+    for _, c in ipairs(Home.Chips) do
+        local on = c.get() and true or false
+        if on ~= c.on then
+            c.on = on
+            Anim.to(c.frame, { BackgroundColor3 = on and T.Container or T.Surface2 }, 0.18, nil, nil, "c")
+            Anim.to(c.stroke, { Color = on and T.Primary or T.Outline }, 0.18, nil, nil, "c")
+            Anim.to(c.label, { TextColor3 = on and T.Highlight or T.Muted }, 0.18, nil, nil, "c")
+        end
+    end
+end
+
+local function tick4(win)
+    sampleTelemetry(win)
+    if not Shell.Built then
+        return
+    end
+    local busy = (Runner.Busy or Fly.Active) and true or false
+    Shell.setBadge(State.Status or "Idle", busy)
+    local dot = Shell.Pill and Shell.Pill.dot
+    if dot then
+        Tel.flip = not Tel.flip
+        Anim.to(dot, { BackgroundTransparency = (busy and Tel.flip) and 0.65 or 0 }, 0.24, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, "p")
+    end
+    if Shell.Open and Shell.Tab == "Home" then
+        updateHome()
+        Graph.render()
+    end
+end
+
+local function tick2()
+    if CP.Dirty and os.clock() - CP.LastBuild > 2 then
+        rebuildList()
+    end
+    if S.AutoRescan and not Runner.Busy then
+        State.Status = rescanStatus() or State.Status
+    end
+    if Shell.Open and Shell.Tab == "Points" then
+        if Pts.listDirty then
+            Pts.rebuild()
+        end
+        if Pts.stateDirty then
+            Pts.refresh()
+        end
+    end
+    if S.Stats and Hud.Label then
+        Hud.Label.Text = "FPS " .. Stat.fps .. " | " .. Stat.ping .. "ms"
+    end
+end
+
+-- ONE Heartbeat connection for everything that runs every frame
+do
+    local t4, t2 = 0, 0
+    addConn(RunService.Heartbeat:Connect(function(dt)
+        if State.Unloaded then
+            return
+        end
+        if Fly.Active then
+            pcall(Fly.step, dt)
+        end
+        if Util.anyActive() then
+            pcall(Util.step, dt)
+        end
+        Stat.acc, Stat.frames = Stat.acc + dt, Stat.frames + 1
+        t4 = t4 + dt
+        if t4 >= 0.25 then
+            local w = t4
+            t4 = 0
+            pcall(tick4, w)
+            t2 = t2 + w
+            if t2 >= 0.5 then
+                t2 = 0
+                pcall(tick2)
+            end
+        end
+    end))
+end
+
+-- ---- unload ---------------------------------------------------------------------------------
+local Loader = {}
+
 local function unload()
     if State.Unloaded then
         return
@@ -3018,13 +4237,9 @@ local function unload()
     State.Unloaded = true
     Runner.Token = Runner.Token + 1
     pcall(Fly.enable, false)
+    pcall(Util.restoreAll)
     Noclip.R = {}
     pcall(Noclip.refresh)
-    pcall(restoreSpeed)
-    pcall(restoreJump)
-    if S.Fullbright then
-        pcall(Fullbright.set, false)
-    end
     if S.Perf then
         pcall(Perf.set, false)
     end
@@ -3035,6 +4250,7 @@ local function unload()
         pcall(Perf.fpsUnlock, false)
     end
     saveNow()
+    pcall(Anim.cancelAll)
     for _, c in ipairs(Conns) do
         pcall(function()
             c:Disconnect()
@@ -3045,130 +4261,219 @@ local function unload()
             Char.Conn:Disconnect()
         end)
     end
-    pcall(function() MainGui:Destroy() end)
-    pcall(function() HudGui:Destroy() end)
-    if UI.LoaderGui then
-        pcall(function() UI.LoaderGui:Destroy() end)
+    for _, g in ipairs({ Shell.Gui or false, Hud.Gui or false, Loader.Gui or false }) do
+        if g then
+            pcall(function()
+                g:Destroy()
+            end)
+        end
     end
     env.TEAM_AKI_OBBY_UNLOAD = nil
 end
 env.TEAM_AKI_OBBY_UNLOAD = unload
-tap(UI.CloseBtn, nil, unload)
 
-local function runLoader(onDone)
-    local gui = mk("ScreenGui", { Name = "TEAM_AKI_OBBY_Loader", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1050 })
+-- two taps within 2.5s (the header X and the Setup button share this)
+requestUnload = function()
+    if State.Unloaded then
+        return
+    end
+    if os.clock() - (Shell.UnloadArmed or 0) < 2.5 then
+        unload()
+        return
+    end
+    Shell.UnloadArmed = os.clock()
+    State.Status = "Tap again to unload"
+end
+
+-- ---- loader: progress is driven by the real startup steps ------------------------------------
+function Loader.show()
+    local gui = new("ScreenGui", {
+        Name = "TEAM_AKI_OBBY_Loader", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1050,
+    }, nil)
     mountGui(gui)
-    UI.LoaderGui = gui
-    mk("UIScale", { Scale = RootScale.Scale }, gui)
-    local c = mk("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(292, 96),
-        BackgroundColor3 = P.Base, BackgroundTransparency = 0.2, BorderSizePixel = 0,
+    Loader.Gui = gui
+    local holder = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(320, 176), BackgroundTransparency = 1,
     }, gui)
-    corner(c, 18)
-    stroke(c, 1.35, 0.44)
-    local t1 = label(c, PANEL_NAME, 16, FB, P.Text)
-    t1.Position, t1.Size = UDim2.fromOffset(18, 14), UDim2.new(1, -36, 0, 22)
-    local status = label(c, "Scanning checkpoints...", 10.5, FR, P.Sub)
-    status.Position, status.Size = UDim2.fromOffset(18, 42), UDim2.new(1, -36, 0, 14)
-    local track = mk("Frame", { Position = UDim2.fromOffset(18, 68), Size = UDim2.new(1, -36, 0, 8), BackgroundColor3 = P.Off, BackgroundTransparency = 0.4, BorderSizePixel = 0 }, c)
-    corner(track, -1)
-    local fill = mk("Frame", { Size = UDim2.fromScale(0.04, 1), BackgroundColor3 = P.Glow, BorderSizePixel = 0 }, track)
-    corner(fill, -1)
-    task.spawn(function()
-        for _, st in ipairs({ { 0.4, "Indexing stages & spawns..." }, { 0.75, "Loading saved points..." }, { 1, "Ready" } }) do
-            if State.Unloaded or not gui.Parent then
-                return
-            end
-            status.Text = st[2]
-            TweenService:Create(fill, TweenInfo.new(0.2, Enum.EasingStyle.Quint), { Size = UDim2.fromScale(st[1], 1) }):Play()
-            task.wait(0.22)
+    local vp = gui.AbsoluteSize
+    Shell.LoaderFit = new("UIScale", { Scale = math.clamp(math.min((math.max(vp.X, 400) - 24) / 320, 1.15), 0.6, 1.15) }, holder)
+    local aura = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 26, 1, 26),
+        BackgroundColor3 = T.Primary, BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, holder)
+    corner(aura, R.XL + 10)
+    local card = new("CanvasGroup", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 14), Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = T.Surface1, BorderSizePixel = 0, GroupTransparency = 1,
+    }, holder)
+    corner(card, R.XL)
+    local border = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 4 }, holder)
+    corner(border, R.XL)
+    local bst = stroke(border, T.Outline, 1.5, 1)
+
+    local trackRing = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 22), Size = UDim2.fromOffset(46, 46), BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, card)
+    corner(trackRing, R.FULL)
+    stroke(trackRing, T.Control, 4, 0)
+    local ring = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 22), Size = UDim2.fromOffset(46, 46), BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, card)
+    corner(ring, R.FULL)
+    local rs = stroke(ring, T.Primary, 4, 0)
+    local grad = new("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.4, 0.2), NumberSequenceKeypoint.new(0.7, 1), NumberSequenceKeypoint.new(1, 1),
+        }),
+    }, rs)
+    Loader.Conn = RunService.Heartbeat:Connect(function()
+        grad.Rotation = (os.clock() * 320) % 360
+    end)
+    addConn(Loader.Conn)
+
+    local t1 = text(card, "TEAM AKI", 16, T.Text, F.Bold, Enum.TextXAlignment.Center)
+    t1.Position, t1.Size = UDim2.fromOffset(0, 80), UDim2.new(1, 0, 0, 22)
+    Loader.Status = text(card, "Starting...", 11, T.Muted, F.Reg, Enum.TextXAlignment.Center)
+    Loader.Status.Position, Loader.Status.Size = UDim2.fromOffset(16, 104), UDim2.new(1, -32, 0, 16)
+    local track = new("Frame", {
+        Position = UDim2.fromOffset(28, 134), Size = UDim2.new(1, -56, 0, 6), BackgroundColor3 = T.Control, BorderSizePixel = 0,
+    }, card)
+    corner(track, R.FULL)
+    Loader.Fill = new("Frame", { Size = UDim2.fromScale(0.02, 1), BackgroundColor3 = T.Primary, BorderSizePixel = 0 }, track)
+    corner(Loader.Fill, R.FULL)
+    Loader.Card, Loader.BorderStroke, Loader.Frac = card, bst, 0.02
+
+    Anim.to(card, { GroupTransparency = 0, Position = UDim2.fromScale(0.5, 0.5) }, 0.35, nil, nil, "g")
+    Anim.to(bst, { Transparency = 0 }, 0.35, nil, nil, "g")
+    Anim.to(aura, { BackgroundTransparency = 0.93 }, 0.4, nil, nil, "g")
+end
+
+function Loader.set(frac, label)
+    if not Loader.Fill or not Loader.Fill.Parent then
+        return
+    end
+    Loader.Frac = math.max(Loader.Frac, math.clamp(frac, 0, 1))
+    Anim.to(Loader.Fill, { Size = UDim2.fromScale(Loader.Frac, 1) }, 0.25, nil, nil, "w")
+    if label then
+        Loader.Status.Text = label
+    end
+end
+
+function Loader.finish()
+    local gui, card = Loader.Gui, Loader.Card
+    if not gui then
+        return
+    end
+    Anim.to(card, { GroupTransparency = 1, Position = UDim2.new(0.5, 0, 0.5, -10) }, 0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.In, "g")
+    Anim.to(Loader.BorderStroke, { Transparency = 1 }, 0.25, nil, nil, "g")
+    task.delay(0.32, function()
+        if Loader.Conn then
+            pcall(function()
+                Loader.Conn:Disconnect()
+            end)
         end
         pcall(function()
             gui:Destroy()
         end)
-        UI.LoaderGui = nil
-        if not State.Unloaded and onDone then
-            onDone()
+        if Loader.Gui == gui then
+            Loader.Gui = nil
         end
     end)
 end
 
--- ONE slow tick (0.5s): status, list refresh, HUD text, checkpoint list rebuild
-local function slowTick()
-    if CP.Dirty and os.clock() - CP.LastBuild > 2 then
-        rebuildList()
+-- ---- startup ---------------------------------------------------------------------------------------
+local function startup()
+    -- sanitise persisted / default values
+    if S.SpeedMethod ~= "Hybrid" and S.SpeedMethod ~= "WalkSpeed" and S.SpeedMethod ~= "CFrame" then
+        S.SpeedMethod = "Hybrid"
     end
-    if S.AutoRescan and not Runner.Busy then
-        State.Status = rescanStatus() or State.Status
+    if not Graph.Metrics[S.GraphMetric] then
+        S.GraphMetric = "FPS"
     end
-    if MainCard.Visible then
-        local total, done = countProgress()
-        statusLabels[1].Text = total .. " found, " .. done .. " done"
-        local e = nextEntry()
-        statusLabels[2].Text = e and (e.Name .. (e.Num and (" #" .. e.Num) or "")) or "none"
-        statusLabels[3].Text = State.Status
-        if S.ActiveTab == "Points" then
-            if listDirty then
-                rebuildLists()
-            end
-            if stateDirty then
-                refreshStates()
-            end
+    S.WalkSpeed = math.clamp(S.WalkSpeed, 16, 150)
+    S.JumpHeight = math.clamp(S.JumpHeight, 7, 120)
+    Graph.Hi = Graph.Metrics[S.GraphMetric].minHi
+
+    do
+        local c = LocalPlayer.Character
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            CP.StartPos = hrp.Position
         end
     end
-    if S.Stats then
-        StatsHud.Text = "FPS " .. Stat.fps .. " | " .. Stat.ping .. "ms"
-    end
-end
+    task.spawn(function() -- the real checkpoint scan; the loader reads CP.Progress from it
+        pcall(fullScan)
+        CP.Progress, CP.ScanDone = 1, true
+    end)
 
--- ONE Heartbeat connection for everything that runs every frame
-do
-    local slow = 0
-    addConn(RunService.Heartbeat:Connect(function(dt)
+    Loader.show()
+    Loader.set(0.05, "Waiting for character...")
+    local t0 = os.clock()
+    while not Char.Root and os.clock() - t0 < 8 and not State.Unloaded do
+        task.wait(0.1)
+    end
+    if State.Unloaded then
+        return
+    end
+
+    Loader.set(0.12, "Building interface...")
+    Shell.build()
+    task.wait()
+    for i, name in ipairs(TAB_NAMES) do
         if State.Unloaded then
             return
         end
-        if Fly.Active then
-            Fly.step(dt)
+        Loader.set(0.12 + 0.46 * (i - 1) / #TAB_NAMES, "Building " .. name .. " tab...")
+        Kit.Scroll = Shell.Pages[name]
+        local ok, err = pcall(Pages[name], Shell.Pages[name])
+        if not ok then
+            warn("[TEAM AKI] " .. name .. " tab failed: " .. tostring(err))
         end
-        Util.step()
-        if S.Stats then
-            Stat.acc, Stat.frames = Stat.acc + dt, Stat.frames + 1
-            if Stat.acc >= 0.5 then
-                Stat.fps = math.floor(Stat.frames / Stat.acc + 0.5)
-                Stat.acc, Stat.frames = 0, 0
-                if StatsService then
-                    pcall(function()
-                        Stat.ping = math.floor(StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
-                    end)
-                end
-            end
-        end
-        slow = slow + dt
-        if slow >= 0.5 then
-            slow = 0
-            pcall(slowTick)
-        end
-    end))
-end
-
-do
-    local c = LocalPlayer.Character
-    local hrp = c and c:FindFirstChild("HumanoidRootPart")
-    if hrp then
-        CP.StartPos = hrp.Position
+        task.wait()
     end
-end
+    Kit.Scroll = nil
+    pcall(Hud.build)
+    pcall(FlyPad.build)
+    Kit.tap(Shell.CloseBtn, requestUnload)
+    Loader.set(0.6, "Scanning checkpoints...")
 
-task.spawn(fullScan)
-if S.PerfPlayers then
-    Perf.hidePlayers(true)
-end
-UI.refreshHud()
+    local t1 = os.clock()
+    while not CP.ScanDone and os.clock() - t1 < 6 and not State.Unloaded do
+        local p = CP.Progress or 0
+        Loader.set(0.6 + 0.32 * p, "Scanning checkpoints... " .. math.floor(p * 100) .. "%")
+        task.wait(0.1)
+    end
+    if State.Unloaded then
+        return
+    end
+    if not CP.ScanDone then
+        Loader.set(0.92, "Scan continues in the background...")
+    end
 
-runLoader(function()
-    Pill.Visible = true
-    setPanelVisible(true)
+    Loader.set(0.95, "Applying settings...")
+    if S.PerfPlayers then
+        Perf.hidePlayers(true)
+    end
+    UI.refreshHud()
+    Shell.selectTab("Home", true)
     UI.syncAll()
-    UI.markListDirty()
+    pcall(rebuildList)
+    task.wait(0.15)
+    Loader.set(1, "Ready")
+    task.wait(0.3)
+    Loader.finish()
+    Shell.Pill.frame.Visible = true
+    Shell.setOpen(true)
+end
+
+task.spawn(function()
+    local ok, err = pcall(startup)
+    if not ok then
+        warn("[TEAM AKI] startup failed: " .. tostring(err))
+        if Loader.Gui then
+            Loader.finish()
+        end
+    end
 end)
+
+
