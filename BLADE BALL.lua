@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://project-reverse.org/content/BladeBall/MainScript.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/GetoScript/BladeBallScript/refs/heads/main/BestOpScript"))()
