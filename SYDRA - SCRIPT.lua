@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://sydra.xyz/Loader.lua"))()
+loadstring(game:HttpGet("https://project-reverse.org/content/BladeBall/MainScript.luau"))()
