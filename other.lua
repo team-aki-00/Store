@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://ahhhhhdsw.vercel.app"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/GetoScript/BladeBallScript/refs/heads/main/BestOpScript"))()
