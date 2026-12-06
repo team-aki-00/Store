@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://get.otterhook.xyz/loader"))()
+loadstring(game:HttpGet("https://api.jnkie.com/api/v1/luascripts/public/61f2d2f994cd75b66a4f1c82dd681cb7873a3744ad4d987abd04e0e8e9fd24e1/download"))()
