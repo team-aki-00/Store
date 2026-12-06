@@ -1,1 +1,1 @@
-loadstring(game:HttpGet('https://api.catvape.dev/script'))()
+loadstring(game:HttpGet("https://get.otterhook.xyz/loader"))()
