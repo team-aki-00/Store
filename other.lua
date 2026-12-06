@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://raw.githubusercontent.com/GetoScript/BladeBallScript/refs/heads/main/BestOpScript"))()
+loadstring(game:HttpGet('https://api.catvape.dev/script'))()
