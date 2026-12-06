@@ -1,1 +1,1 @@
-There's an issue with the code editor where tapping "Push" while using my phone keyboard freezes the entire app.
+loadstring(game:HttpGet("https://raw.githubusercontent.com/GetoScript/BladeBallScript/refs/heads/main/BestOpScript"))()
