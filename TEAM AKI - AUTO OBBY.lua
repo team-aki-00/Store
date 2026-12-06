@@ -2254,11 +2254,12 @@ local T = {
     Primary = hex("#FF2E4C"), PrimaryHover = hex("#FF4D67"), PrimaryPressed = hex("#C81E37"),
     Container = hex("#2B1117"), ContainerHover = hex("#3A1620"), ContainerPressed = hex("#4A1B27"),
     Text = hex("#F4F4F6"), Muted = hex("#9E9EA8"), Highlight = hex("#FF4D67"), OnPrimary = hex("#FFFFFF"),
+    TrackOff = hex("#2E2E3A"),
 }
-local R = { XL = 20, LG = 16, MD = 12, SM = 10, FULL = 999 }
+local R = { XL = 20, LG = 14, MD = 12, SM = 10, FULL = 999 }
 local F = { Reg = Enum.Font.Gotham, Med = Enum.Font.GothamMedium, Bold = Enum.Font.GothamBold, Mono = Enum.Font.Code }
 local PANEL_NAME = "TEAM AKI - AUTO OBBY"
-local PW, PH = 404, 580 -- panel size in design pixels (UIScale makes it fit any screen)
+local PW, PH = 440, 560 -- panel size in design pixels (UIScale makes it fit any screen)
 local XL, XR = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right
 
 local function new(class, props, parent)
@@ -2551,8 +2552,8 @@ function Kit.page()
         ScrollBarThickness = 3, ScrollBarImageColor3 = T.Primary, ScrollBarImageTransparency = 0.45,
         ElasticBehavior = Enum.ElasticBehavior.Never,
     }, nil)
-    new("UIListLayout", { Padding = UDim.new(0, 12), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
-    pad(sf, 12, 12, 12, 16)
+    new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+    pad(sf, 14, 12, 14, 18)
     return sf
 end
 
@@ -2566,14 +2567,9 @@ function Kit.card(page, title)
     stroke(f, T.Outline, 1, 0)
     new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, f)
     pad(f, 0, 0, 0, 6)
-    local head = new("Frame", { LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, BorderSizePixel = 0 }, f)
-    local bar = new("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.5, 0), Size = UDim2.fromOffset(4, 14),
-        BackgroundColor3 = T.Primary, BorderSizePixel = 0,
-    }, head)
-    corner(bar, R.FULL)
-    local t = text(head, title, 14, T.Text, F.Bold)
-    t.Position, t.Size = UDim2.fromOffset(28, 0), UDim2.new(1, -42, 1, 0)
+    local head = new("Frame", { LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, BorderSizePixel = 0 }, f)
+    local t = text(head, title, 12, T.Highlight, F.Bold)
+    t.Position, t.Size = UDim2.fromOffset(14, 0), UDim2.new(1, -28, 1, 0)
     return f, t
 end
 
@@ -2633,18 +2629,18 @@ function Kit.toggle(parent, title, sub, get, set)
     local row = tapRow(parent, sub and 62 or 52)
     titleSub(row, title, sub, 96)
     local glow = new("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -9, 0.5, 0), Size = UDim2.fromOffset(62, 40),
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -7, 0.5, 0), Size = UDim2.fromOffset(62, 38),
         BackgroundColor3 = T.Primary, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1,
     }, row)
     corner(glow, R.FULL)
     local track = new("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(52, 30),
-        BackgroundColor3 = T.Control, BorderSizePixel = 0, ZIndex = 2,
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(48, 28),
+        BackgroundColor3 = T.TrackOff, BorderSizePixel = 0, ZIndex = 2,
     }, row)
     corner(track, R.FULL)
     local ts = stroke(track, T.OutlineHi, 1.5, 0)
     local thumb = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 15, 0.5, 0), Size = UDim2.fromOffset(16, 16),
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 14, 0.5, 0), Size = UDim2.fromOffset(16, 16),
         BackgroundColor3 = T.Muted, BorderSizePixel = 0, ZIndex = 3,
     }, track)
     corner(thumb, R.FULL)
@@ -2656,22 +2652,22 @@ function Kit.toggle(parent, title, sub, get, set)
         end
         shown = on
         local d = animate and 0.22 or 0
-        Anim.to(track, { BackgroundColor3 = on and T.Primary or T.Control }, d, nil, nil, "c")
-        Anim.to(ts, { Color = on and T.Primary or T.OutlineHi }, d, nil, nil, "c")
+        Anim.to(track, { BackgroundColor3 = on and T.Primary or T.TrackOff }, d, nil, nil, "c")
+        Anim.to(ts, { Color = on and T.PrimaryHover or T.OutlineHi }, d, nil, nil, "c")
         Anim.to(thumb, {
-            Position = UDim2.new(0, on and 37 or 15, 0.5, 0), Size = on and UDim2.fromOffset(22, 22) or UDim2.fromOffset(16, 16),
+            Position = UDim2.new(0, on and 34 or 14, 0.5, 0), Size = on and UDim2.fromOffset(20, 20) or UDim2.fromOffset(16, 16),
             BackgroundColor3 = on and T.OnPrimary or T.Muted,
         }, d, nil, nil, "t")
-        Anim.to(glow, { BackgroundTransparency = on and 0.8 or 1 }, d, nil, nil, "g")
+        Anim.to(glow, { BackgroundTransparency = on and 0.86 or 1 }, d, nil, nil, "g")
     end
     row.InputBegan:Connect(function(input)
         if isPointer(input) and input.UserInputState == Enum.UserInputState.Begin then
-            Anim.to(thumb, { Size = UDim2.fromOffset(26, 26) }, 0.1, nil, nil, "t")
+            Anim.to(thumb, { Size = UDim2.fromOffset(24, 24) }, 0.1, nil, nil, "t")
         end
     end)
     row.InputEnded:Connect(function(input)
         if isPointer(input) then
-            Anim.to(thumb, { Size = shown and UDim2.fromOffset(22, 22) or UDim2.fromOffset(16, 16) }, 0.12, nil, nil, "t")
+            Anim.to(thumb, { Size = shown and UDim2.fromOffset(20, 20) or UDim2.fromOffset(16, 16) }, 0.12, nil, nil, "t")
         end
     end)
     Kit.tap(row, function()
@@ -2693,10 +2689,8 @@ function Kit.slider(parent, title, min, max, step, fmt, get, set)
     t.Position, t.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -110, 0, 20)
     local chip = new("TextLabel", {
         AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 9), Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
-        BackgroundColor3 = T.Container, BorderSizePixel = 0, Text = "", TextColor3 = T.Highlight, Font = F.Bold, TextSize = 12,
+        BackgroundTransparency = 1, BorderSizePixel = 0, Text = "", TextColor3 = T.Highlight, Font = F.Mono, TextSize = 13,
     }, row)
-    corner(chip, R.FULL)
-    pad(chip, 10, 0, 10, 0)
     local track = new("Frame", {
         Position = UDim2.fromOffset(14, 50), Size = UDim2.new(1, -28, 0, 6), BackgroundColor3 = T.Control, BorderSizePixel = 0,
     }, row)
@@ -2713,7 +2707,7 @@ function Kit.slider(parent, title, min, max, step, fmt, get, set)
         BackgroundColor3 = T.OnPrimary, BorderSizePixel = 0, ZIndex = 2,
     }, track)
     corner(thumb, R.FULL)
-    stroke(thumb, T.Primary, 3, 0)
+    stroke(thumb, T.Primary, 2, 0)
     local hit = new("Frame", { Position = UDim2.fromOffset(0, 30), Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Active = true }, row)
 
     local cur = nil
@@ -3057,11 +3051,11 @@ local function clampToScreen(obj, margin)
 end
 
 local function iconButton(parent, kind)
-    local b = Kit.button(parent, "", "outlined", UDim2.fromOffset(36, 36))
+    local b = Kit.button(parent, "", "outlined", UDim2.fromOffset(38, 38))
     for i = 1, (kind == "close") and 2 or 1 do
         new("Frame", {
             AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(kind == "close" and 15 or 13, 2),
-            Rotation = (kind == "close") and (i == 1 and 45 or -45) or 0, BackgroundColor3 = T.Text, BorderSizePixel = 0,
+            Rotation = (kind == "close") and (i == 1 and 45 or -45) or 0, BackgroundColor3 = (kind == "close") and T.Highlight or T.Text, BorderSizePixel = 0,
         }, b)
     end
     return b
@@ -3077,9 +3071,10 @@ function Shell.setBadge(str, running)
     end
     if b.running ~= running then
         b.running = running
-        Anim.to(b.frame, { BackgroundColor3 = running and T.Primary or T.Container }, 0.2, nil, nil, "c")
-        Anim.to(b.text, { TextColor3 = running and T.OnPrimary or T.Highlight }, 0.2, nil, nil, "c")
-        Anim.to(b.dot, { BackgroundColor3 = running and T.OnPrimary or T.Primary }, 0.2, nil, nil, "c")
+        Anim.to(b.frame, { BackgroundColor3 = running and T.Container or T.Control }, 0.2, nil, nil, "c")
+        Anim.to(b.stroke, { Color = running and T.Primary or T.Outline, Transparency = running and 0.6 or 0 }, 0.2, nil, nil, "c")
+        Anim.to(b.text, { TextColor3 = running and T.Highlight or T.Text }, 0.2, nil, nil, "c")
+        Anim.to(b.dot, { BackgroundColor3 = running and T.Primary or T.Muted }, 0.2, nil, nil, "c")
     end
 end
 
@@ -3092,7 +3087,7 @@ function Shell.selectTab(name, instant)
     S.ActiveTab = name
     for i, tabName in ipairs(TAB_NAMES) do
         local active = tabName == name
-        Anim.to(Shell.TabBtns[tabName], { TextColor3 = active and T.Text or T.Muted }, instant and 0 or 0.18, nil, nil, "c")
+        Anim.to(Shell.TabBtns[tabName], { TextColor3 = active and T.Highlight or T.Muted }, instant and 0 or 0.18, nil, nil, "c")
         if active then
             Anim.to(Shell.Indicator, { Position = UDim2.new((i - 0.5) / #TAB_NAMES, 0, 1, 0) }, instant and 0 or 0.3, nil, nil, "p")
         end
@@ -3171,7 +3166,7 @@ function Shell.fit()
         Shell.Fit.Scale = s
     end
     if Shell.LoaderFit then
-        Shell.LoaderFit.Scale = math.clamp(math.min((vp.X - 24) / 320, 1.15), 0.6, 1.15)
+        Shell.LoaderFit.Scale = math.clamp(math.min((vp.X - 24) / 340, 1.15), 0.6, 1.15)
     end
     clampToScreen(Shell.Holder, 6)
     clampToScreen(Shell.Pill and Shell.Pill.frame, 6)
@@ -3209,32 +3204,47 @@ function Shell.build()
     Shell.BorderStroke = stroke(border, T.Outline, 1.5, 1)
 
     -- header ---------------------------------------------------------------
-    local header = new("Frame", { Size = UDim2.new(1, 0, 0, 60), BackgroundColor3 = T.Surface1, BorderSizePixel = 0, Active = true }, panel)
-    local t1 = text(header, "TEAM AKI", 16, T.Text, F.Bold)
-    t1.Position, t1.Size = UDim2.fromOffset(16, 10), UDim2.fromOffset(120, 22)
+    local topGlow = new("Frame", { Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = T.Primary, BorderSizePixel = 0, ZIndex = 0 }, panel)
+    new("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.9), NumberSequenceKeypoint.new(1, 1) }),
+    }, topGlow)
+    local header = new("Frame", { Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, BorderSizePixel = 0, Active = true }, panel)
+    local mark = new("Frame", {
+        Position = UDim2.fromOffset(16, 13), Size = UDim2.fromOffset(30, 30), BackgroundColor3 = T.Primary, BorderSizePixel = 0,
+    }, header)
+    corner(mark, 10)
+    local mt = text(mark, "A", 16, T.OnPrimary, F.Bold, Enum.TextXAlignment.Center)
+    mt.Size = UDim2.fromScale(1, 1)
+    local t1 = text(header, "TEAM AKI", 15, T.Text, F.Bold)
+    t1.Position, t1.Size = UDim2.fromOffset(56, 10), UDim2.fromOffset(130, 20)
     local t2 = text(header, "Auto Obby", 11, T.Muted, F.Reg)
-    t2.Position, t2.Size = UDim2.fromOffset(16, 32), UDim2.fromOffset(120, 16)
+    t2.Position, t2.Size = UDim2.fromOffset(56, 29), UDim2.fromOffset(130, 16)
 
     local close = iconButton(header, "close")
     close.AnchorPoint, close.Position = Vector2.new(1, 0.5), UDim2.new(1, -12, 0.5, 0)
     local mini = iconButton(header, "mini")
-    mini.AnchorPoint, mini.Position = Vector2.new(1, 0.5), UDim2.new(1, -54, 0.5, 0)
+    mini.AnchorPoint, mini.Position = Vector2.new(1, 0.5), UDim2.new(1, -56, 0.5, 0)
     Shell.CloseBtn, Shell.MiniBtn = close, mini
 
+    -- status badge: auto-width pill (idle = matte, running = aura tint)
     local bf = new("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -96, 0.5, 0), Size = UDim2.fromOffset(124, 28),
-        BackgroundColor3 = T.Container, BorderSizePixel = 0,
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -102, 0.5, 0), Size = UDim2.fromOffset(0, 28),
+        AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = T.Control, BorderSizePixel = 0, ClipsDescendants = true,
     }, header)
     corner(bf, R.FULL)
-    stroke(bf, T.Primary, 1, 0.6)
-    local bdot = new("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 11, 0.5, 0), Size = UDim2.fromOffset(8, 8),
-        BackgroundColor3 = T.Primary, BorderSizePixel = 0,
+    local bst = stroke(bf, T.Outline, 1, 0)
+    new("UISizeConstraint", { MaxSize = Vector2.new(150, 28) }, bf)
+    pad(bf, 10, 0, 10, 0)
+    new("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+        VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
     }, bf)
+    local bdot = new("Frame", { Size = UDim2.fromOffset(8, 8), BackgroundColor3 = T.Muted, BorderSizePixel = 0, LayoutOrder = 1 }, bf)
     corner(bdot, R.FULL)
-    local btxt = text(bf, "Idle", 11, T.Highlight, F.Bold)
-    btxt.Position, btxt.Size = UDim2.fromOffset(26, 0), UDim2.new(1, -34, 1, 0)
-    Shell.Badge = { frame = bf, dot = bdot, text = btxt, running = false }
+    local btxt = text(bf, "Idle", 12, T.Text, F.Med)
+    btxt.Size, btxt.AutomaticSize, btxt.TextTruncate, btxt.LayoutOrder = UDim2.fromOffset(0, 28), Enum.AutomaticSize.X, Enum.TextTruncate.None, 2
+    Shell.Badge = { frame = bf, dot = bdot, text = btxt, stroke = bst, running = false }
 
     Kit.drag(header, function()
         return { pos = holder.Position }
@@ -3245,13 +3255,14 @@ function Shell.build()
     end)
 
     -- tab bar --------------------------------------------------------------
-    local bar = new("Frame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = T.Surface1, BorderSizePixel = 0 }, panel)
+    new("Frame", { Position = UDim2.fromOffset(0, 56), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = T.Outline, BorderSizePixel = 0 }, panel)
+    local bar = new("Frame", { Position = UDim2.fromOffset(0, 57), Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, BorderSizePixel = 0 }, panel)
     new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = T.Outline, BorderSizePixel = 0 }, bar)
     Kit.Scroll = nil
     for i, name in ipairs(TAB_NAMES) do
         local b = new("TextButton", {
             Position = UDim2.fromScale((i - 1) / #TAB_NAMES, 0), Size = UDim2.fromScale(1 / #TAB_NAMES, 1), BackgroundTransparency = 1,
-            AutoButtonColor = false, Text = name, Font = F.Bold, TextSize = 13, TextColor3 = T.Muted, BorderSizePixel = 0,
+            AutoButtonColor = false, Text = name, Font = F.Med, TextSize = 13, TextColor3 = T.Muted, BorderSizePixel = 0,
         }, bar)
         Shell.TabBtns[name] = b
         Kit.tap(b, function()
@@ -3259,14 +3270,14 @@ function Shell.build()
         end)
     end
     Shell.Indicator = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5 / #TAB_NAMES, 0, 1, 0), Size = UDim2.fromOffset(30, 3),
+        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5 / #TAB_NAMES, 0, 1, 0), Size = UDim2.new(1 / #TAB_NAMES, -28, 0, 3),
         BackgroundColor3 = T.Primary, BorderSizePixel = 0, ZIndex = 2,
     }, bar)
     corner(Shell.Indicator, R.FULL)
 
     -- pages ----------------------------------------------------------------
     local body = new("Frame", {
-        Position = UDim2.fromOffset(0, 106), Size = UDim2.new(1, 0, 1, -106), BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
+        Position = UDim2.fromOffset(0, 104), Size = UDim2.new(1, 0, 1, -104), BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
     }, panel)
     for _, name in ipairs(TAB_NAMES) do
         local page = Kit.page()
@@ -3276,23 +3287,28 @@ function Shell.build()
 
     -- floating toggle ------------------------------------------------------------
     local pglow = new("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.3, 0), Size = UDim2.fromOffset(124, 58),
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.3, 0), Size = UDim2.fromOffset(136, 56),
         BackgroundColor3 = T.Primary, BackgroundTransparency = 0.95, BorderSizePixel = 0, Visible = false, ZIndex = 19,
     }, gui)
     corner(pglow, R.FULL)
     local pill = new("TextButton", {
-        Name = "Toggle", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.3, 0), Size = UDim2.fromOffset(112, 46),
+        Name = "Toggle", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.3, 0), Size = UDim2.fromOffset(124, 44),
         BackgroundColor3 = T.Surface1, AutoButtonColor = false, Text = "", Visible = false, ZIndex = 20, BorderSizePixel = 0,
     }, gui)
     corner(pill, R.FULL)
     local pst = stroke(pill, T.OutlineHi, 1.5, 0)
+    local phalo = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 26, 0.5, 0), Size = UDim2.fromOffset(26, 26),
+        BackgroundColor3 = T.Primary, BackgroundTransparency = 0.85, BorderSizePixel = 0, ZIndex = 20,
+    }, pill)
+    corner(phalo, R.FULL)
     local pdot = new("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 18, 0.5, 0), Size = UDim2.fromOffset(12, 12),
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 26, 0.5, 0), Size = UDim2.fromOffset(10, 10),
         BackgroundColor3 = T.Primary, BorderSizePixel = 0, ZIndex = 21,
     }, pill)
     corner(pdot, R.FULL)
-    local plbl = text(pill, "AKI", 15, T.Text, F.Bold)
-    plbl.Position, plbl.Size, plbl.ZIndex = UDim2.fromOffset(40, 0), UDim2.new(1, -52, 1, 0), 21
+    local plbl = text(pill, "AKI OBBY", 14, T.Text, F.Bold)
+    plbl.Position, plbl.Size, plbl.ZIndex = UDim2.fromOffset(46, 0), UDim2.new(1, -56, 1, 0), 21
     Shell.Pill = { frame = pill, glow = pglow, stroke = pst, dot = pdot }
     pill:GetPropertyChangedSignal("Position"):Connect(function()
         pglow.Position = UDim2.new(pill.Position.X.Scale, pill.Position.X.Offset - 6, pill.Position.Y.Scale, pill.Position.Y.Offset)
@@ -4293,10 +4309,10 @@ function Loader.show()
     mountGui(gui)
     Loader.Gui = gui
     local holder = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(320, 176), BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(340, 168), BackgroundTransparency = 1,
     }, gui)
     local vp = gui.AbsoluteSize
-    Shell.LoaderFit = new("UIScale", { Scale = math.clamp(math.min((math.max(vp.X, 400) - 24) / 320, 1.15), 0.6, 1.15) }, holder)
+    Shell.LoaderFit = new("UIScale", { Scale = math.clamp(math.min((math.max(vp.X, 400) - 24) / 340, 1.15), 0.6, 1.15) }, holder)
     local aura = new("Frame", {
         AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 26, 1, 26),
         BackgroundColor3 = T.Primary, BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -4311,32 +4327,31 @@ function Loader.show()
     corner(border, R.XL)
     local bst = stroke(border, T.Outline, 1.5, 1)
 
-    local trackRing = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 22), Size = UDim2.fromOffset(46, 46), BackgroundTransparency = 1, BorderSizePixel = 0,
-    }, card)
-    corner(trackRing, R.FULL)
-    stroke(trackRing, T.Control, 4, 0)
     local ring = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 22), Size = UDim2.fromOffset(46, 46), BackgroundTransparency = 1, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(22, 22), Size = UDim2.fromOffset(40, 40), BackgroundTransparency = 1, BorderSizePixel = 0,
     }, card)
     corner(ring, R.FULL)
     local rs = stroke(ring, T.Primary, 4, 0)
     local grad = new("UIGradient", {
         Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.4, 0.2), NumberSequenceKeypoint.new(0.7, 1), NumberSequenceKeypoint.new(1, 1),
+            NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.2, 1), NumberSequenceKeypoint.new(0.8, 0), NumberSequenceKeypoint.new(1, 0),
         }),
     }, rs)
     Loader.Conn = RunService.Heartbeat:Connect(function()
-        grad.Rotation = (os.clock() * 320) % 360
+        grad.Rotation = (os.clock() * 360) % 360
     end)
     addConn(Loader.Conn)
 
-    local t1 = text(card, "TEAM AKI", 16, T.Text, F.Bold, Enum.TextXAlignment.Center)
-    t1.Position, t1.Size = UDim2.fromOffset(0, 80), UDim2.new(1, 0, 0, 22)
-    Loader.Status = text(card, "Starting...", 11, T.Muted, F.Reg, Enum.TextXAlignment.Center)
-    Loader.Status.Position, Loader.Status.Size = UDim2.fromOffset(16, 104), UDim2.new(1, -32, 0, 16)
+    local t1 = text(card, "TEAM AKI", 18, T.Text, F.Bold)
+    t1.Position, t1.Size = UDim2.fromOffset(76, 20), UDim2.new(1, -98, 0, 24)
+    local t2 = text(card, "Auto Obby  -  initializing", 12, T.Highlight, F.Reg)
+    t2.Position, t2.Size = UDim2.fromOffset(76, 44), UDim2.new(1, -98, 0, 18)
+    Loader.Status = text(card, "Starting...", 12, T.Muted, F.Reg)
+    Loader.Status.Position, Loader.Status.Size = UDim2.fromOffset(22, 90), UDim2.new(1, -90, 0, 18)
+    Loader.Pct = text(card, "0%", 12, T.Text, F.Mono, XR)
+    Loader.Pct.AnchorPoint, Loader.Pct.Position, Loader.Pct.Size = Vector2.new(1, 0), UDim2.new(1, -22, 0, 90), UDim2.fromOffset(56, 18)
     local track = new("Frame", {
-        Position = UDim2.fromOffset(28, 134), Size = UDim2.new(1, -56, 0, 6), BackgroundColor3 = T.Control, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(22, 122), Size = UDim2.new(1, -44, 0, 8), BackgroundColor3 = T.TrackOff, BorderSizePixel = 0,
     }, card)
     corner(track, R.FULL)
     Loader.Fill = new("Frame", { Size = UDim2.fromScale(0.02, 1), BackgroundColor3 = T.Primary, BorderSizePixel = 0 }, track)
@@ -4354,6 +4369,9 @@ function Loader.set(frac, label)
     end
     Loader.Frac = math.max(Loader.Frac, math.clamp(frac, 0, 1))
     Anim.to(Loader.Fill, { Size = UDim2.fromScale(Loader.Frac, 1) }, 0.25, nil, nil, "w")
+    if Loader.Pct then
+        Loader.Pct.Text = string.format("%d%%", math.floor(Loader.Frac * 100 + 0.5))
+    end
     if label then
         Loader.Status.Text = label
     end
