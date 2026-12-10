@@ -35,7 +35,7 @@ local function scriptFunction(...)
   2. Dual Color System, Engine Strength & Smooth Morph Transitions:
      - Arrow and Square Boxes maintain independent HSV colors, transparencies,
        and matching settings (Arrow Weight & Box Fill Style) plus selectable
-       Engine Strength (1200-2400) with Auto-Save.
+       Engine Strength (1200-2800) with Auto-Save.
      - Dynamic Island uses a Matte Veil crossfade + UIScale morph so collapsing
        back into TEAM AKI glides smoothly without abrupt snapping.
   3. Zero-Waste Runtime Optimization & Compiler Safety:
@@ -214,18 +214,18 @@ local Config = {
 	boxEndTransparency = 0.20,
 	boxStyle = "Tinted",   -- "Outline" | "Tinted" | "Solid"
 	indicatorStyle = "Both", -- "Arrow" | "Boxes" | "Both"
-	botRating = 1200,        -- 3500, 3000, 2800, 2500, 2200, 2000, 1700, 1400, 1200
+	botRating = 1200,        -- 2800, 2400, 2100, 1800, 1500, 1200
 	autoSave = true,
 	floatingPos = nil,       -- Defaults to bottom-center until dragged
 }
 
-local VALID_BOT_RATINGS = { 3500, 3000, 2800, 2500, 2200, 2000, 1700, 1400, 1200 }
+local VALID_BOT_RATINGS = { 2800, 2400, 2100, 1800, 1500, 1200 }
 
 local function normalizeBotRating(raw)
 	if typeof(raw) ~= "number" then
 		return 1200
 	end
-	local clamped = math.clamp(math.round(raw), 1200, 3500)
+	local clamped = math.clamp(math.round(raw), 1200, 2800)
 	local bestRating = 1200
 	local bestDiff = math.huge
 	for _, r in ipairs(VALID_BOT_RATINGS) do
@@ -2000,7 +2000,7 @@ end
 local function buildEngineRatingCard(scrollBody, layoutOrder)
 	local card = Instance.new("Frame")
 	card.Name = "EngineRatingCard"
-	card.Size = UDim2.new(1, 0, 0, 126)
+	card.Size = UDim2.new(1, 0, 0, 98)
 	card.BackgroundColor3 = Theme.CardBg
 	card.BackgroundTransparency = 0.14
 	card.ClipsDescendants = true
@@ -2060,7 +2060,7 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 
 	local tray = Instance.new("Frame")
 	tray.Position = UDim2.fromOffset(0, 19)
-	tray.Size = UDim2.new(1, 0, 0, 89)
+	tray.Size = UDim2.new(1, 0, 0, 61)
 	tray.BackgroundColor3 = Theme.AmoledBlack
 	tray.BackgroundTransparency = 0.20
 	tray.ClipsDescendants = true
@@ -4195,7 +4195,8 @@ local function initChessEngine()
 				Vis.activeBoardFlipped = Vis.cachedBoardFlipped
 				local posKey = buildPositionKey(session)
 
-				local cached = (posKey == Worker.lastSolvedPosKey and Worker.cachedSolution) or Worker.solutionCache[posKey]
+				local wasDisplayedKey = (posKey == Worker.lastSolvedPosKey and Worker.cachedSolution ~= nil)
+				local cached = wasDisplayedKey and Worker.cachedSolution or Worker.solutionCache[posKey]
 				if cached then
 					Worker.lastSolvedPosKey = posKey
 					Worker.cachedSolution = cached
@@ -4203,7 +4204,7 @@ local function initChessEngine()
 						local style = Config.indicatorStyle
 						local needArrow = (style == "Arrow" or style == "Both") and (not Vis.nativeArrowActive and not Vis.customArrowActive)
 						local needBoxes = (style == "Boxes" or style == "Both") and (not Vis.boxIndicatorActive)
-						if needArrow or needBoxes then
+						if (not wasDisplayedKey) or needArrow or needBoxes then
 							applyCurrentSolutionVisuals()
 						end
 					end
