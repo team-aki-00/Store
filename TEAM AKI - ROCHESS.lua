@@ -27,18 +27,29 @@ local function scriptFunction(...)
   [1] SCRIPT ANALYSIS & REWORK NOTES — TEAM AKI ROCHESS MOVE-ASSIST
 ================================================================================
   Verified Core Analysis (from working Rochess reference script):
-  1. Synchronized 2D Arrow & Square Box Architecture:
+  1. Dual-Engine Architecture (Local Vortex + Remote Stockfish):
+     - Supports instant switching between Local VortexBot (1200-2800 ELO) and the
+       Stockfish REST API at https://host-g5u3.go.altare.global (GET /health
+       diagnostic, POST /analyze). The API always runs at maximum strength, so only
+       depth (1-50) and think time (50 ms - 50 s) are sent; there is no rating control.
+     - Computes validated 6-field FEN strings (both kings + valid turn) from
+       session.startFen + session.ucis, debounces board updates, checks every reply
+       against the position that was sent, and guards async callbacks with
+       activeThinkTicket and composite position keys.
+  2. Synchronized 2D Arrow & Square Box Architecture:
+     - Auto Move plays the move through the board's own input handling (touch only,
+       never the mouse), with a measured touch-tap fallback. Move timing follows the
+       Minimum/Maximum Delay sliders (0.1 s - 10.0 s, counted from the start of your turn).
      - Uses custom SleekChevronArrow (origin dot, halo-stroked shaft, and fused
        chevron tip) layered cleanly over FromBox2D/ToBox2D on verified 2D boards,
        avoiding Rochess native setArrow overlap/mismatch; falls back cleanly to
        App.board:setArrow + 3D SelectionBox on 3D boards.
-  2. Dual Color System, Engine Strength & Smooth Morph Transitions:
-     - Arrow and Square Boxes maintain independent HSV colors, transparencies,
-       and matching settings (Arrow Weight & Box Fill Style) plus selectable
-       Engine Strength (1200-2800) with Auto-Save.
-     - Dynamic Island uses a Matte Veil crossfade + UIScale morph so collapsing
-       back into TEAM AKI glides smoothly without abrupt snapping.
-  3. Zero-Waste Runtime Optimization & Compiler Safety:
+  3. Dual Color System, Tabbed Settings & Responsive Scaling:
+     - Dynamic Island separates Controls (visuals & overlays) from Settings
+       (Engine Switcher, Vortex Bot Rating, Stockfish Depth/Think Time)
+       with responsive viewport sizing, auto-height tabs, and slot-keyed
+       non-snapping Matte Veil crossfade transitions.
+  4. Zero-Waste Runtime Optimization & Compiler Safety:
      - Dirty-checked RenderStepped loops skip idle board/drag frames completely,
        lazy tap listeners unhook on release, active tweens cancel cleanly per slot,
        and modular builders stay under 100 live locals (<200 Luau limit).
@@ -138,9 +149,13 @@ local Runtime = {
 	lastScrollAt = 0,
 	onSettingsVisualChanged = function(_instant) end,
 	onEngineRatingChanged = function() end,
+	onEngineConfigChanged = function() end,
 	onMoveHelperToggled = function() end,
 	onMoveHelperGuiToggled = function() end,
+	onAutoMoveToggled = function() end,
+	invalidateAutoMove = function() end,
 	setFloatingStatus = function() end,
+	checkStockfishHealth = function(_cb) end,
 	cleanupVisuals = function() end,
 }
 
@@ -192,6 +207,9 @@ local ActiveConfigPath = resolveConfigPath()
 local Config = {
 	moveHelper = true,
 	moveHelperGui = true,
+	autoMove = false,
+	autoMoveMinDelayMs = 200,
+	autoMoveMaxDelayMs = 600,
 	arrowGradient = true,
 	arrowHue = 0.975,
 	arrowSat = 0.88,
@@ -214,12 +232,35 @@ local Config = {
 	boxEndTransparency = 0.20,
 	boxStyle = "Tinted",   -- "Outline" | "Tinted" | "Solid"
 	indicatorStyle = "Both", -- "Arrow" | "Boxes" | "Both"
-	botRating = 1200,        -- 2800, 2400, 2100, 1800, 1500, 1200
+	engineMode = "Vortex",   -- "Vortex" | "Stockfish"
+	botRating = 1200,        -- Local Vortex: 2800, 2400, 2100, 1800, 1500, 1200
+	stockfishDepth = 50,       -- Stockfish: 1..50
+	stockfishMovetime = 1000,  -- Stockfish: 50..50000 ms
 	autoSave = true,
 	floatingPos = nil,       -- Defaults to bottom-center until dragged
 }
 
+local STOCKFISH_HOST = "host-g5u3.go.altare.global"
+local STOCKFISH_HTTPS_BASE = "https://" .. STOCKFISH_HOST
+local STOCKFISH_HTTP_BASE = "http://" .. STOCKFISH_HOST
+local STOCKFISH_MIN_DEPTH = 1
+local STOCKFISH_MAX_DEPTH = 50
+local STOCKFISH_MIN_MOVETIME = 50
+local STOCKFISH_MAX_MOVETIME = 50000
+local STOCKFISH_DEBOUNCE_SEC = 0.15
+-- Saved depth/think-time values from before the maximum-strength API (1-20 / <=1000 ms)
+-- are ignored once, so an old low cap does not silently limit the engine.
+local STOCKFISH_SETTINGS_VERSION = 2
+local STOCKFISH_DEFAULT_START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
 local VALID_BOT_RATINGS = { 2800, 2400, 2100, 1800, 1500, 1200 }
+
+local function normalizeEngineMode(raw)
+	if raw == "Stockfish" then
+		return "Stockfish"
+	end
+	return "Vortex"
+end
 
 local function normalizeBotRating(raw)
 	if typeof(raw) ~= "number" then
@@ -236,6 +277,65 @@ local function normalizeBotRating(raw)
 		end
 	end
 	return bestRating
+end
+
+local function normalizeStockfishDepth(raw)
+	if typeof(raw) ~= "number" or raw ~= raw then
+		return 50
+	end
+	return math.clamp(math.round(raw), STOCKFISH_MIN_DEPTH, STOCKFISH_MAX_DEPTH)
+end
+
+local function normalizeStockfishMovetime(raw)
+	if typeof(raw) ~= "number" or raw ~= raw then
+		return 1000
+	end
+	return math.clamp(math.round(raw), STOCKFISH_MIN_MOVETIME, STOCKFISH_MAX_MOVETIME)
+end
+
+-- Think-time slider steps (ms), 50 ms up to the API maximum of 50 s.
+local THINK_TIME_PRESETS = { 50, 100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500, 10000, 15000, 20000, 30000, 40000, 50000 }
+
+local function formatThinkTime(ms)
+	if ms < 1000 then
+		return string.format("%d ms", math.floor(ms + 0.5))
+	end
+	local seconds = ms / 1000
+	if math.abs(seconds - math.floor(seconds + 0.5)) < 0.001 then
+		return string.format("%d s", math.floor(seconds + 0.5))
+	end
+	return string.format("%.1f s", seconds)
+end
+
+local function nearestThinkTimeIndex(ms)
+	local bestIdx, bestDiff = 1, math.huge
+	for i, preset in ipairs(THINK_TIME_PRESETS) do
+		local d = math.abs(preset - ms)
+		if d < bestDiff then
+			bestIdx, bestDiff = i, d
+		end
+	end
+	return bestIdx
+end
+
+-- The depth/think time the engine is actually using. Slider drags change Config
+-- immediately, but this only follows once the slider has settled, so dragging never
+-- fires a burst of long searches at the server.
+local function sfSettings()
+	local applied = Runtime.sfApplied
+	if not applied then
+		applied = { depth = Config.stockfishDepth, movetime = Config.stockfishMovetime }
+		Runtime.sfApplied = applied
+	end
+	return applied
+end
+
+-- Auto Move delay range: 0.1 s to 10.0 s, stored in milliseconds in 0.1 s steps.
+local function normalizeAutoMoveDelay(raw, fallback)
+	if typeof(raw) ~= "number" or raw ~= raw then
+		return fallback
+	end
+	return math.clamp(math.floor(raw / 100 + 0.5) * 100, 100, 10000)
 end
 
 local function getArrowColor()
@@ -278,6 +378,9 @@ local function saveSettingsImmediate()
 		return HttpService:JSONEncode({
 			moveHelper = Config.moveHelper,
 			moveHelperGui = Config.moveHelperGui,
+			autoMove = Config.autoMove,
+			autoMoveMinDelayMs = Config.autoMoveMinDelayMs,
+			autoMoveMaxDelayMs = Config.autoMoveMaxDelayMs,
 			arrowGradient = Config.arrowGradient,
 			arrowHue = Config.arrowHue,
 			arrowSat = Config.arrowSat,
@@ -300,7 +403,11 @@ local function saveSettingsImmediate()
 			boxEndTransparency = Config.boxEndTransparency,
 			boxStyle = Config.boxStyle,
 			indicatorStyle = Config.indicatorStyle,
+			engineMode = Config.engineMode,
 			botRating = Config.botRating,
+			stockfishDepth = Config.stockfishDepth,
+			stockfishMovetime = Config.stockfishMovetime,
+			settingsVersion = STOCKFISH_SETTINGS_VERSION,
 			autoSave = Config.autoSave,
 			floatingPos = Config.floatingPos,
 		})
@@ -363,6 +470,18 @@ local function loadSettings()
 	end
 	if typeof(data.moveHelperGui) == "boolean" then
 		Config.moveHelperGui = data.moveHelperGui
+	end
+	if typeof(data.autoMove) == "boolean" then
+		Config.autoMove = data.autoMove
+	end
+	if typeof(data.autoMoveMinDelayMs) == "number" then
+		Config.autoMoveMinDelayMs = normalizeAutoMoveDelay(data.autoMoveMinDelayMs, Config.autoMoveMinDelayMs)
+	end
+	if typeof(data.autoMoveMaxDelayMs) == "number" then
+		Config.autoMoveMaxDelayMs = normalizeAutoMoveDelay(data.autoMoveMaxDelayMs, Config.autoMoveMaxDelayMs)
+	end
+	if Config.autoMoveMinDelayMs > Config.autoMoveMaxDelayMs then
+		Config.autoMoveMaxDelayMs = Config.autoMoveMinDelayMs
 	end
 	if typeof(data.arrowGradient) == "boolean" then
 		Config.arrowGradient = data.arrowGradient
@@ -442,6 +561,17 @@ local function loadSettings()
 
 	if typeof(data.botRating) == "number" then
 		Config.botRating = normalizeBotRating(data.botRating)
+	end
+	if data.engineMode == "Vortex" or data.engineMode == "Stockfish" then
+		Config.engineMode = normalizeEngineMode(data.engineMode)
+	end
+	if data.settingsVersion == STOCKFISH_SETTINGS_VERSION then
+		if typeof(data.stockfishDepth) == "number" then
+			Config.stockfishDepth = normalizeStockfishDepth(data.stockfishDepth)
+		end
+		if typeof(data.stockfishMovetime) == "number" then
+			Config.stockfishMovetime = normalizeStockfishMovetime(data.stockfishMovetime)
+		end
 	end
 	if data.indicatorStyle == "Arrow" or data.indicatorStyle == "Boxes" or data.indicatorStyle == "Both" then
 		Config.indicatorStyle = data.indicatorStyle
@@ -618,6 +748,85 @@ function UIHelpers.getViewportSize()
 	return Vector2.new(1280, 720)
 end
 
+function UIHelpers.getSafeTopOffset()
+	local topInset = 0
+	if GuiService then
+		local ok, insetVec = pcall(function()
+			return GuiService:GetGuiInset()
+		end)
+		if ok and typeof(insetVec) == "Vector2" then
+			topInset = math.max(0, insetVec.Y)
+		end
+	end
+	return math.clamp(math.round(math.max(12, topInset + 6)), 12, 64)
+end
+
+function UIHelpers.getIslandTopOffset()
+	-- The main ScreenGui requests ScreenInsets.None below, so its coordinate
+	-- origin is the physical top edge of the screen. Keep this at exactly 40 px.
+	-- On older clients where ScreenInsets.None is unavailable, the GUI falls
+	-- back to the legacy inset-aware coordinate space; compensate for that inset.
+	local targetScreenOffset = 40
+	local supportsScreenInsetsNone = pcall(function()
+		local _ = Enum.ScreenInsets.None
+	end)
+	if supportsScreenInsetsNone then
+		return targetScreenOffset
+	end
+
+	local topInset = 0
+	if GuiService then
+		local ok, inset = pcall(function()
+			return GuiService:GetGuiInset()
+		end)
+		if ok and typeof(inset) == "Vector2" then
+			topInset = math.max(0, inset.Y)
+		end
+	end
+	return targetScreenOffset - topInset
+end
+
+function UIHelpers.fitText(lbl, minSize, maxSize)
+	if not lbl then
+		return nil
+	end
+	lbl.TextScaled = true
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.ClipsDescendants = true
+	local c = Instance.new("UITextSizeConstraint")
+	c.MinTextSize = minSize or 8
+	c.MaxTextSize = maxSize or (lbl.TextSize > 0 and lbl.TextSize or 11)
+	c.Parent = lbl
+	return c
+end
+
+function UIHelpers.bindCameraViewport(onChanged)
+	local vpConn = nil
+	local function hookCamera()
+		if vpConn then
+			untrackConnection(vpConn)
+			vpConn = nil
+		end
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		vpConn = trackConnection(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+			if not Runtime.IsDestroyed then
+				onChanged(UIHelpers.getViewportSize())
+			end
+		end))
+	end
+	hookCamera()
+	trackConnection(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+		if Runtime.IsDestroyed then
+			return
+		end
+		hookCamera()
+		onChanged(UIHelpers.getViewportSize())
+	end))
+end
+
 -- Finger-safe tap: cancels cleanly if user scrolls, drags (>6px), or target is clipped outside ScrollBody
 function UIHelpers.bindSafeTap(target, onTap)
 	local activeInput = nil
@@ -748,6 +957,7 @@ function UIHelpers.bindPointerDrag(target, onStart, onMove, onEnd, options)
 		local startPos = Vector2.new(input.Position.X, input.Position.Y)
 		local startTime = os.clock()
 		local startCanvasY = (insideScroll and scrollBody) and scrollBody.CanvasPosition.Y or nil
+		local originalScrollingEnabled = scrollBody and scrollBody.ScrollingEnabled
 		local deferTouchSlop = isTouch and (insideScroll or dragSlop > 0)
 		local effectiveSlop = deferTouchSlop and math.max(dragSlop, 6) or dragSlop
 		local passedSlop = (effectiveSlop <= 0)
@@ -780,7 +990,9 @@ function UIHelpers.bindPointerDrag(target, onStart, onMove, onEnd, options)
 			endConn = untrackConnection(endConn)
 			uisEndConn = untrackConnection(uisEndConn)
 			if scrollChanged and scrollBody then
-				scrollBody.ScrollingEnabled = true
+				-- Restore the original state; the Dynamic Island intentionally keeps
+				-- scrolling disabled because its panel now grows to its full content.
+				scrollBody.ScrollingEnabled = (originalScrollingEnabled == true)
 			end
 			if not startedCalled and wasCleanLift and not cancelledAsScroll and isTouch and axisLock == "horizontal" and endedPos and not Runtime.IsDestroyed then
 				local scrolled = startCanvasY and scrollBody and math.abs(scrollBody.CanvasPosition.Y - startCanvasY) > 1.5
@@ -883,14 +1095,17 @@ end
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "TeamAkiMoveAssist"
 ScreenGui.ResetOnSpawn = false
-ScreenGui.IgnoreGuiInset = true
+ScreenGui.IgnoreGuiInset = false
+pcall(function()
+	ScreenGui.ScreenInsets = Enum.ScreenInsets.None
+end)
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.DisplayOrder = 999
 
 local BoardOverlayGui = Instance.new("ScreenGui")
 BoardOverlayGui.Name = "TeamAkiBoardOverlay"
 BoardOverlayGui.ResetOnSpawn = false
-BoardOverlayGui.IgnoreGuiInset = true
+BoardOverlayGui.IgnoreGuiInset = false
 pcall(function()
 	BoardOverlayGui.ScreenInsets = Enum.ScreenInsets.None
 end)
@@ -950,12 +1165,17 @@ local function buildCheckboxButton(parent, size, pos, layoutOrder, labelText, in
 	lbl.Font = Enum.Font.GothamBold
 	lbl.Text = labelText
 	lbl.TextSize = 11
+	lbl.TextScaled = true
 	lbl.TextTruncate = Enum.TextTruncate.AtEnd
 	lbl.TextColor3 = Theme.TextPrimary
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	lbl.TextYAlignment = Enum.TextYAlignment.Center
 	lbl.ZIndex = 38
 	lbl.Parent = btn
+	local lblConstraint = Instance.new("UITextSizeConstraint")
+	lblConstraint.MinTextSize = 9
+	lblConstraint.MaxTextSize = 11
+	lblConstraint.Parent = lbl
 
 	local box = Instance.new("Frame")
 	box.AnchorPoint = Vector2.new(1, 0.5)
@@ -991,14 +1211,17 @@ local function buildCheckboxButton(parent, size, pos, layoutOrder, labelText, in
 	local state = initialValue
 	local function applyVisual(val, instant)
 		if instant then
+			UIHelpers.cancelTween(fill, "bg")
+			UIHelpers.cancelTween(checkMark, "alpha")
+			UIHelpers.cancelTween(boxStroke, "stroke")
 			fill.BackgroundTransparency = val and 0 or 1
 			checkMark.TextTransparency = val and 0 or 1
 			boxStroke.Color = val and Theme.BloodBright or Theme.BorderMuted
 			return
 		end
-		UIHelpers.tween(fill, Tweens.QUART_OUT, { BackgroundTransparency = val and 0 or 1 })
-		UIHelpers.tween(checkMark, Tweens.QUART_FAST, { TextTransparency = val and 0 or 1 })
-		UIHelpers.tween(boxStroke, Tweens.QUART_OUT, { Color = val and Theme.BloodBright or Theme.BorderMuted })
+		UIHelpers.tween(fill, Tweens.QUART_OUT, { BackgroundTransparency = val and 0 or 1 }, "bg")
+		UIHelpers.tween(checkMark, Tweens.QUART_FAST, { TextTransparency = val and 0 or 1 }, "alpha")
+		UIHelpers.tween(boxStroke, Tweens.QUART_OUT, { Color = val and Theme.BloodBright or Theme.BorderMuted }, "stroke")
 	end
 	applyVisual(state, true)
 
@@ -1010,10 +1233,10 @@ local function buildCheckboxButton(parent, size, pos, layoutOrder, labelText, in
 		end
 	end)
 	trackConnection(btn.MouseEnter:Connect(function()
-		UIHelpers.tween(cardStroke, Tweens.QUART_FAST, { Transparency = 0 })
+		UIHelpers.tween(cardStroke, Tweens.QUART_FAST, { Transparency = 0 }, "stroke")
 	end))
 	trackConnection(btn.MouseLeave:Connect(function()
-		UIHelpers.tween(cardStroke, Tweens.QUART_FAST, { Transparency = 0.25 })
+		UIHelpers.tween(cardStroke, Tweens.QUART_FAST, { Transparency = 0.25 }, "stroke")
 	end))
 end
 
@@ -1064,6 +1287,7 @@ local function buildIndicatorStyleCard(scrollBody, layoutOrder)
 	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
 	titleLbl.ZIndex = 37
 	titleLbl.Parent = titleRow
+	UIHelpers.fitText(titleLbl, 8, 10)
 
 	local segTrack = Instance.new("Frame")
 	segTrack.Position = UDim2.fromOffset(0, 20)
@@ -1102,7 +1326,7 @@ local function buildIndicatorStyleCard(scrollBody, layoutOrder)
 				if instant then
 					btn.TextColor3 = targetCol
 				else
-					UIHelpers.tween(btn, Tweens.QUART_FAST, { TextColor3 = targetCol })
+					UIHelpers.tween(btn, Tweens.QUART_FAST, { TextColor3 = targetCol }, "col")
 				end
 			end
 			if selected then
@@ -1110,7 +1334,7 @@ local function buildIndicatorStyleCard(scrollBody, layoutOrder)
 				if instant then
 					pillHighlight.Position = targetPos
 				else
-					UIHelpers.tween(pillHighlight, Tweens.QUINT_FAST, { Position = targetPos })
+					UIHelpers.tween(pillHighlight, Tweens.QUINT_FAST, { Position = targetPos }, "pos")
 				end
 			end
 		end
@@ -1130,6 +1354,11 @@ local function buildIndicatorStyleCard(scrollBody, layoutOrder)
 		btn.AutoButtonColor = false
 		btn.ZIndex = 39
 		btn.Parent = segTrack
+		local btnPad = Instance.new("UIPadding")
+		btnPad.PaddingLeft = UDim.new(0, 4)
+		btnPad.PaddingRight = UDim.new(0, 4)
+		btnPad.Parent = btn
+		UIHelpers.fitText(btn, 7, 11)
 		buttons[opt.key] = btn
 
 		UIHelpers.bindSafeTap(btn, function()
@@ -1181,6 +1410,7 @@ local function buildCompactChipToggle(parent, size, pos, labelText, onTap)
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	lbl.ZIndex = 39
 	lbl.Parent = btn
+	UIHelpers.fitText(lbl, 8, 10)
 
 	local dot = Instance.new("Frame")
 	dot.AnchorPoint = Vector2.new(1, 0.5)
@@ -1282,9 +1512,15 @@ local function buildStopSelectorRow(parent, layoutOrder, onSelectStop)
 		lbl.Font = Enum.Font.GothamBold
 		lbl.Text = text
 		lbl.TextSize = 10
+		lbl.TextScaled = false
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.ClipsDescendants = true
 		lbl.TextColor3 = Theme.TextMuted
 		lbl.ZIndex = 40
 		lbl.Parent = row
+		local szC = Instance.new("UISizeConstraint")
+		szC.MaxSize = Vector2.new(84, 14)
+		szC.Parent = lbl
 
 		return btn, swatch, swCorner, lbl
 	end
@@ -1320,7 +1556,7 @@ local function applyTabSwatchColor(swatch, grad, isGrad, c1, c2)
 	})
 end
 
-local function buildAppearanceCard(scrollBody, layoutOrder)
+local function buildAppearanceCard(scrollBody, layoutOrder, onLayoutStateChanged)
 	local card = Instance.new("Frame")
 	card.Name = "AppearanceCard"
 	card.Size = UDim2.new(1, 0, 0, 0)
@@ -1412,9 +1648,15 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		lbl.Font = Enum.Font.GothamBold
 		lbl.Text = labelText
 		lbl.TextSize = 11
+		lbl.TextScaled = false
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.ClipsDescendants = true
 		lbl.TextColor3 = Theme.TextPrimary
 		lbl.ZIndex = 40
 		lbl.Parent = row
+		local szC = Instance.new("UISizeConstraint")
+		szC.MaxSize = Vector2.new(88, 14)
+		szC.Parent = lbl
 
 		return btn, swatch, swGrad, lbl
 	end
@@ -1427,6 +1669,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	GradTogglesRow.Name = "GradientTogglesRow"
 	GradTogglesRow.Size = UDim2.new(1, 0, 0, 26)
 	GradTogglesRow.BackgroundTransparency = 1
+	GradTogglesRow.ClipsDescendants = true
 	GradTogglesRow.LayoutOrder = 2
 	GradTogglesRow.ZIndex = 37
 	GradTogglesRow.Parent = card
@@ -1441,6 +1684,9 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		end
 		refreshAppearanceUI(false)
 		Runtime.onSettingsVisualChanged(false)
+		if onLayoutStateChanged then
+			onLayoutStateChanged()
+		end
 		scheduleAutoSave()
 	end)
 
@@ -1451,6 +1697,9 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		end
 		refreshAppearanceUI(false)
 		Runtime.onSettingsVisualChanged(false)
+		if onLayoutStateChanged then
+			onLayoutStateChanged()
+		end
 		scheduleAutoSave()
 	end)
 
@@ -1467,43 +1716,52 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	local ColorHeaderRow = Instance.new("Frame")
 	ColorHeaderRow.Size = UDim2.new(1, 0, 0, 18)
 	ColorHeaderRow.BackgroundTransparency = 1
+	ColorHeaderRow.ClipsDescendants = true
 	ColorHeaderRow.LayoutOrder = 4
 	ColorHeaderRow.ZIndex = 37
 	ColorHeaderRow.Parent = card
 
 	local ColorTitleLbl = Instance.new("TextLabel")
-	ColorTitleLbl.Size = UDim2.new(0.58, 0, 1, 0)
+	ColorTitleLbl.Size = UDim2.new(1, -98, 1, 0)
 	ColorTitleLbl.BackgroundTransparency = 1
 	ColorTitleLbl.Font = Enum.Font.GothamBold
 	ColorTitleLbl.Text = "Origin Colour"
 	ColorTitleLbl.TextSize = 11
-	ColorTitleLbl.TextTruncate = Enum.TextTruncate.AtEnd
 	ColorTitleLbl.TextColor3 = Theme.TextPrimary
 	ColorTitleLbl.TextXAlignment = Enum.TextXAlignment.Left
 	ColorTitleLbl.ZIndex = 38
 	ColorTitleLbl.Parent = ColorHeaderRow
+	UIHelpers.fitText(ColorTitleLbl, 8, 11)
 
 	local ColorHexLbl = Instance.new("TextLabel")
 	ColorHexLbl.AnchorPoint = Vector2.new(1, 0.5)
-	ColorHexLbl.Position = UDim2.new(1, -32, 0.5, 0)
-	ColorHexLbl.Size = UDim2.fromOffset(66, 16)
-	ColorHexLbl.BackgroundTransparency = 1
+	ColorHexLbl.Position = UDim2.new(1, -28, 0.5, 0)
+	ColorHexLbl.Size = UDim2.fromOffset(64, 16)
+	ColorHexLbl.BackgroundColor3 = Theme.AmoledBlack
+	ColorHexLbl.BackgroundTransparency = 0.25
 	ColorHexLbl.Font = Enum.Font.Code
 	ColorHexLbl.Text = "#DB1A37"
-	ColorHexLbl.TextSize = 11
+	ColorHexLbl.TextSize = 10
 	ColorHexLbl.TextColor3 = Theme.Champagne
-	ColorHexLbl.TextXAlignment = Enum.TextXAlignment.Right
+	ColorHexLbl.TextXAlignment = Enum.TextXAlignment.Center
 	ColorHexLbl.ZIndex = 38
 	ColorHexLbl.Parent = ColorHeaderRow
+	UIHelpers.addCorner(ColorHexLbl, UDim.new(0, 5))
+	UIHelpers.addStroke(ColorHexLbl, Theme.BorderMuted, 1, 0.45)
+	local hexPad = Instance.new("UIPadding")
+	hexPad.PaddingLeft = UDim.new(0, 4)
+	hexPad.PaddingRight = UDim.new(0, 4)
+	hexPad.Parent = ColorHexLbl
+	UIHelpers.fitText(ColorHexLbl, 7, 10)
 
 	local ColorPreviewSwatch = Instance.new("Frame")
 	ColorPreviewSwatch.AnchorPoint = Vector2.new(1, 0.5)
-	ColorPreviewSwatch.Position = UDim2.new(1, 0, 0.5, 0)
-	ColorPreviewSwatch.Size = UDim2.fromOffset(24, 16)
+	ColorPreviewSwatch.Position = UDim2.new(1, -1, 0.5, 0)
+	ColorPreviewSwatch.Size = UDim2.fromOffset(22, 14)
 	ColorPreviewSwatch.BackgroundColor3 = getArrowColor()
 	ColorPreviewSwatch.ZIndex = 38
 	ColorPreviewSwatch.Parent = ColorHeaderRow
-	UIHelpers.addCorner(ColorPreviewSwatch, UDim.new(0, 6))
+	UIHelpers.addCorner(ColorPreviewSwatch, UDim.new(0, 5))
 	UIHelpers.addStroke(ColorPreviewSwatch, Color3.new(1, 1, 1), 1, 0.75)
 
 	local SVBox = Instance.new("Frame")
@@ -1545,7 +1803,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	end
 
 	local function svCursorPos(s, v)
-		return UDim2.new(s, math.round((0.5 - s) * 14), 1 - v, math.round((v - 0.5) * 14))
+		return UDim2.new(s, math.round((0.5 - s) * 18), 1 - v, math.round((v - 0.5) * 18))
 	end
 
 	local SVCursor = Instance.new("Frame")
@@ -1577,6 +1835,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		HueLabel.TextXAlignment = Enum.TextXAlignment.Left
 		HueLabel.ZIndex = 38
 		HueLabel.Parent = HueRow
+		UIHelpers.fitText(HueLabel, 8, 10)
 	end
 
 	local HueAngleLbl = Instance.new("TextLabel")
@@ -1591,6 +1850,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	HueAngleLbl.TextXAlignment = Enum.TextXAlignment.Right
 	HueAngleLbl.ZIndex = 38
 	HueAngleLbl.Parent = HueRow
+	UIHelpers.fitText(HueAngleLbl, 8, 10)
 
 	local HueHitbox = Instance.new("Frame")
 	HueHitbox.Name = "HueHitbox"
@@ -1605,7 +1865,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	HueTrack.Name = "HueTrack"
 	HueTrack.AnchorPoint = Vector2.new(0.5, 0.5)
 	HueTrack.Position = UDim2.fromScale(0.5, 0.5)
-	HueTrack.Size = UDim2.new(1, -16, 0, 8)
+	HueTrack.Size = UDim2.new(1, -22, 0, 8)
 	HueTrack.BackgroundColor3 = Color3.new(1, 1, 1)
 	HueTrack.BorderSizePixel = 0
 	HueTrack.ZIndex = 38
@@ -1655,6 +1915,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	TransLabel.TextXAlignment = Enum.TextXAlignment.Left
 	TransLabel.ZIndex = 38
 	TransLabel.Parent = TransRow
+	UIHelpers.fitText(TransLabel, 8, 10)
 
 	local TransValueLbl = Instance.new("TextLabel")
 	TransValueLbl.AnchorPoint = Vector2.new(1, 0)
@@ -1668,6 +1929,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	TransValueLbl.TextXAlignment = Enum.TextXAlignment.Right
 	TransValueLbl.ZIndex = 38
 	TransValueLbl.Parent = TransRow
+	UIHelpers.fitText(TransValueLbl, 8, 10)
 
 	local TransHitbox = Instance.new("Frame")
 	TransHitbox.Name = "TransHitbox"
@@ -1681,7 +1943,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	local TransTrack = Instance.new("Frame")
 	TransTrack.AnchorPoint = Vector2.new(0.5, 0.5)
 	TransTrack.Position = UDim2.fromScale(0.5, 0.5)
-	TransTrack.Size = UDim2.new(1, -16, 0, 8)
+	TransTrack.Size = UDim2.new(1, -22, 0, 8)
 	TransTrack.BackgroundColor3 = Theme.AmoledBlack
 	TransTrack.BackgroundTransparency = 0.15
 	TransTrack.ZIndex = 38
@@ -1725,6 +1987,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 	ModeTitleLbl.TextXAlignment = Enum.TextXAlignment.Left
 	ModeTitleLbl.ZIndex = 38
 	ModeTitleLbl.Parent = ModeSection
+	UIHelpers.fitText(ModeTitleLbl, 8, 10)
 
 	local ModeTrack = Instance.new("Frame")
 	ModeTrack.Position = UDim2.fromOffset(0, 18)
@@ -1758,11 +2021,15 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		b.Font = Enum.Font.GothamBold
 		b.Text = ""
 		b.TextSize = 10
-		b.TextTruncate = Enum.TextTruncate.AtEnd
 		b.TextColor3 = Theme.TextMuted
 		b.AutoButtonColor = false
 		b.ZIndex = 39
 		b.Parent = ModeTrack
+		local bPad = Instance.new("UIPadding")
+		bPad.PaddingLeft = UDim.new(0, 4)
+		bPad.PaddingRight = UDim.new(0, 4)
+		bPad.Parent = b
+		UIHelpers.fitText(b, 8, 10)
 		ModeBtns[i] = b
 	end
 
@@ -1858,7 +2125,7 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 			if instant then
 				ModeBtns[idx].TextColor3 = col
 			else
-				UIHelpers.tween(ModeBtns[idx], Tweens.QUART_FAST, { TextColor3 = col })
+				UIHelpers.tween(ModeBtns[idx], Tweens.QUART_FAST, { TextColor3 = col }, "col")
 			end
 		end
 
@@ -1892,12 +2159,18 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		if activeTarget ~= "arrow" then
 			activeTarget = "arrow"
 			refreshAppearanceUI(false)
+			if onLayoutStateChanged then
+				onLayoutStateChanged()
+			end
 		end
 	end)
 	UIHelpers.bindSafeTap(BoxTargetBtn, function()
 		if activeTarget ~= "boxes" then
 			activeTarget = "boxes"
 			refreshAppearanceUI(false)
+			if onLayoutStateChanged then
+				onLayoutStateChanged()
+			end
 		end
 	end)
 	for idx, btn in ipairs(ModeBtns) do
@@ -1995,12 +2268,17 @@ local function buildAppearanceCard(scrollBody, layoutOrder)
 		Runtime.onSettingsVisualChanged(true)
 		scheduleAutoSave()
 	end, "horizontal")
+
+	return function()
+		return (activeTarget == "boxes" and Config.boxGradient) or (activeTarget ~= "boxes" and Config.arrowGradient)
+	end
 end
 
 local function buildEngineRatingCard(scrollBody, layoutOrder)
 	local card = Instance.new("Frame")
 	card.Name = "EngineRatingCard"
-	card.Size = UDim2.new(1, 0, 0, 98)
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
 	card.BackgroundColor3 = Theme.CardBg
 	card.BackgroundTransparency = 0.14
 	card.ClipsDescendants = true
@@ -2017,9 +2295,15 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 	pad.PaddingBottom = UDim.new(0, 9)
 	pad.Parent = card
 
+	local list = Instance.new("UIListLayout")
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 7)
+	list.Parent = card
+
 	local titleRow = Instance.new("Frame")
-	titleRow.Size = UDim2.new(1, 0, 0, 13)
+	titleRow.Size = UDim2.new(1, 0, 0, 14)
 	titleRow.BackgroundTransparency = 1
+	titleRow.LayoutOrder = 1
 	titleRow.ZIndex = 37
 	titleRow.Parent = card
 
@@ -2040,10 +2324,12 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.Text = "Bot Rating"
 	titleLbl.TextSize = 10
+	titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
 	titleLbl.TextColor3 = Theme.TextMuted
 	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
 	titleLbl.ZIndex = 37
 	titleLbl.Parent = titleRow
+	UIHelpers.fitText(titleLbl, 8, 10)
 
 	local tierLbl = Instance.new("TextLabel")
 	tierLbl.AnchorPoint = Vector2.new(1, 0.5)
@@ -2057,14 +2343,16 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 	tierLbl.TextXAlignment = Enum.TextXAlignment.Right
 	tierLbl.ZIndex = 37
 	tierLbl.Parent = titleRow
+	UIHelpers.fitText(tierLbl, 8, 10)
 
 	local tray = Instance.new("Frame")
-	tray.Position = UDim2.fromOffset(0, 19)
 	tray.Size = UDim2.new(1, 0, 0, 61)
+	tray.AutomaticSize = Enum.AutomaticSize.Y
 	tray.BackgroundColor3 = Theme.AmoledBlack
 	tray.BackgroundTransparency = 0.20
 	tray.ClipsDescendants = true
 	tray.BorderSizePixel = 0
+	tray.LayoutOrder = 2
 	tray.ZIndex = 37
 	tray.Parent = card
 	UIHelpers.addCorner(tray, UDim.new(0, 10))
@@ -2115,7 +2403,8 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 		cell.Parent = tray
 
 		local fill = Instance.new("Frame")
-		fill.Size = UDim2.fromScale(1, 1)
+		fill.Position = UDim2.fromOffset(1, 1)
+		fill.Size = UDim2.new(1, -2, 1, -2)
 		fill.BackgroundColor3 = Color3.new(1, 1, 1)
 		fill.BackgroundTransparency = 1
 		fill.BorderSizePixel = 0
@@ -2136,6 +2425,11 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 		b.AutoButtonColor = false
 		b.ZIndex = 39
 		b.Parent = cell
+		local bPad = Instance.new("UIPadding")
+		bPad.PaddingLeft = UDim.new(0, 3)
+		bPad.PaddingRight = UDim.new(0, 3)
+		bPad.Parent = b
+		UIHelpers.fitText(b, 8, 10)
 		btns[idx] = { btn = b, fill = fill, stroke = stroke }
 
 		UIHelpers.bindSafeTap(b, function()
@@ -2149,24 +2443,557 @@ local function buildEngineRatingCard(scrollBody, layoutOrder)
 	end
 
 	refresh(true)
+	return card
+end
+
+local function buildNumericSliderRow(parent, layoutOrder, labelText, minVal, maxVal, stepVal, formatFn, getVal, setVal, onAfterChange, snapToStep)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 44)
+	row.BackgroundTransparency = 1
+	row.ClipsDescendants = true
+	row.LayoutOrder = layoutOrder
+	row.ZIndex = 37
+	row.Parent = parent
+
+	local topRow = Instance.new("Frame")
+	topRow.Size = UDim2.new(1, 0, 0, 14)
+	topRow.BackgroundTransparency = 1
+	topRow.ClipsDescendants = true
+	topRow.ZIndex = 38
+	topRow.Parent = row
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.66, -4, 1, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.Text = labelText
+	lbl.TextSize = 10
+	lbl.TextColor3 = Theme.TextMuted
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 38
+	lbl.Parent = topRow
+	UIHelpers.fitText(lbl, 7, 10)
+
+	local valLbl = Instance.new("TextLabel")
+	valLbl.AnchorPoint = Vector2.new(1, 0)
+	valLbl.Position = UDim2.fromScale(1, 0)
+	valLbl.Size = UDim2.new(0.34, 0, 1, 0)
+	valLbl.BackgroundTransparency = 1
+	valLbl.Font = Enum.Font.Code
+	valLbl.Text = formatFn(getVal())
+	valLbl.TextSize = 10
+	valLbl.TextColor3 = Theme.Champagne
+	valLbl.TextXAlignment = Enum.TextXAlignment.Right
+	valLbl.ZIndex = 38
+	valLbl.Parent = topRow
+	UIHelpers.fitText(valLbl, 7, 10)
+
+	local controlsRow = Instance.new("Frame")
+	controlsRow.Position = UDim2.fromOffset(0, 16)
+	controlsRow.Size = UDim2.new(1, 0, 0, 26)
+	controlsRow.BackgroundTransparency = 1
+	controlsRow.ZIndex = 38
+	controlsRow.Parent = row
+
+	local function makeStepBtn(name, xScale, xOff, text)
+		local b = Instance.new("TextButton")
+		b.Name = name
+		b.AnchorPoint = Vector2.new(xScale, 0.5)
+		b.Position = UDim2.new(xScale, xOff, 0.5, 0)
+		b.Size = UDim2.fromOffset(22, 20)
+		b.BackgroundColor3 = Theme.AmoledBlack
+		b.BackgroundTransparency = 0.15
+		b.Font = Enum.Font.GothamBold
+		b.Text = text
+		b.TextSize = 11
+		b.TextColor3 = Theme.TextPrimary
+		b.AutoButtonColor = false
+		b.ZIndex = 39
+		b.Parent = controlsRow
+		UIHelpers.fitText(b, 8, 11)
+		UIHelpers.addCorner(b, UDim.new(0, 6))
+		UIHelpers.addStroke(b, Theme.BorderMuted, 1, 0.25)
+		return b
+	end
+
+	local minusBtn = makeStepBtn("MinusBtn", 0, 1, "-")
+	local plusBtn = makeStepBtn("PlusBtn", 1, -1, "+")
+
+	local hitbox = Instance.new("Frame")
+	hitbox.Position = UDim2.fromOffset(27, 0)
+	hitbox.Size = UDim2.new(1, -54, 1, 0)
+	hitbox.BackgroundTransparency = 1
+	hitbox.Active = true
+	hitbox.ZIndex = 38
+	hitbox.Parent = controlsRow
+
+	local track = Instance.new("Frame")
+	track.AnchorPoint = Vector2.new(0.5, 0.5)
+	track.Position = UDim2.fromScale(0.5, 0.5)
+	track.Size = UDim2.new(1, -22, 0, 8)
+	track.BackgroundColor3 = Theme.AmoledBlack
+	track.BackgroundTransparency = 0.15
+	track.ZIndex = 38
+	track.Parent = hitbox
+	UIHelpers.addCorner(track, UDim.new(1, 0))
+	UIHelpers.addStroke(track, Theme.BorderMuted, 1, 0.25)
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale(0, 1)
+	fill.BackgroundColor3 = Color3.new(1, 1, 1)
+	fill.BorderSizePixel = 0
+	fill.ZIndex = 39
+	fill.Parent = track
+	UIHelpers.addCorner(fill, UDim.new(1, 0))
+	UIHelpers.addMaroonGradient(fill, 0, Theme.BloodBright)
+
+	local thumb = Instance.new("Frame")
+	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+	thumb.Position = UDim2.fromScale(0, 0.5)
+	thumb.Size = UDim2.fromOffset(14, 14)
+	thumb.BackgroundColor3 = Theme.BloodBright
+	thumb.ZIndex = 40
+	thumb.Parent = track
+	UIHelpers.addCorner(thumb, UDim.new(1, 0))
+	UIHelpers.addStroke(thumb, Color3.new(1, 1, 1), 1.5, 0.12)
+
+	local function refresh(instant)
+		local cur = math.clamp(getVal(), minVal, maxVal)
+		local ratio = (maxVal > minVal) and ((cur - minVal) / (maxVal - minVal)) or 0
+		valLbl.Text = formatFn(cur)
+		if instant then
+			fill.Size = UDim2.new(ratio, 0, 1, 0)
+			thumb.Position = UDim2.new(ratio, 0, 0.5, 0)
+		else
+			UIHelpers.tween(fill, Tweens.QUART_FAST, { Size = UDim2.new(ratio, 0, 1, 0) }, "size")
+			UIHelpers.tween(thumb, Tweens.QUART_FAST, { Position = UDim2.new(ratio, 0, 0.5, 0) }, "pos")
+		end
+	end
+
+	local function commit(nextVal, instant)
+		if snapToStep and stepVal and stepVal > 0 then
+			nextVal = minVal + math.floor((nextVal - minVal) / stepVal + 0.5) * stepVal
+		end
+		local clamped = math.clamp(math.round(nextVal), minVal, maxVal)
+		local prev = getVal()
+		setVal(clamped)
+		refresh(instant)
+		if clamped ~= prev and onAfterChange then
+			onAfterChange(clamped)
+		end
+	end
+
+	local function applyFromPos(pos)
+		local absPos, absSize = track.AbsolutePosition, track.AbsoluteSize
+		if absSize.X <= 0 then
+			return
+		end
+		local r = math.clamp((pos.X - absPos.X) / absSize.X, 0, 1)
+		commit(minVal + r * (maxVal - minVal), true)
+	end
+
+	UIHelpers.bindPointerDrag(hitbox, function(pos)
+		UIHelpers.tween(thumb, Tweens.QUART_FAST, { Size = UDim2.fromOffset(17, 17) }, "size")
+		applyFromPos(pos)
+	end, applyFromPos, function()
+		UIHelpers.tween(thumb, Tweens.QUART_FAST, { Size = UDim2.fromOffset(14, 14) }, "size")
+		scheduleAutoSave()
+	end, { blockScroll = true, insideScroll = true, axisLock = "horizontal", dragSlop = 6 })
+
+	UIHelpers.bindSafeTap(minusBtn, function()
+		commit(getVal() - stepVal, false)
+		scheduleAutoSave()
+	end)
+	UIHelpers.bindSafeTap(plusBtn, function()
+		commit(getVal() + stepVal, false)
+		scheduleAutoSave()
+	end)
+
+	refresh(true)
+	return { refresh = refresh }
+end
+
+local function buildEngineSwitcherCard(parent, layoutOrder, onModeChanged)
+	local card = Instance.new("Frame")
+	card.Name = "EngineSwitcherCard"
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = Theme.CardBg
+	card.BackgroundTransparency = 0.14
+	card.ClipsDescendants = true
+	card.LayoutOrder = layoutOrder
+	card.ZIndex = 36
+	card.Parent = parent
+	UIHelpers.addCorner(card, UDim.new(0, 14))
+	UIHelpers.addGradientStroke(card, 1, 0.25, 25, Theme.CardBorder, Theme.IslandBorder, Theme.CardBorder)
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.PaddingTop = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.Parent = card
+
+	local list = Instance.new("UIListLayout")
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 8)
+	list.Parent = card
+
+	local titleRow = Instance.new("Frame")
+	titleRow.Size = UDim2.new(1, 0, 0, 14)
+	titleRow.BackgroundTransparency = 1
+	titleRow.LayoutOrder = 1
+	titleRow.ZIndex = 37
+	titleRow.Parent = card
+
+	local pip = Instance.new("Frame")
+	pip.AnchorPoint = Vector2.new(0, 0.5)
+	pip.Position = UDim2.new(0, 0, 0.5, 0)
+	pip.Size = UDim2.fromOffset(4, 4)
+	pip.BackgroundColor3 = Theme.Champagne
+	pip.BorderSizePixel = 0
+	pip.ZIndex = 37
+	pip.Parent = titleRow
+	UIHelpers.addCorner(pip, UDim.new(1, 0))
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Size = UDim2.new(0.55, -10, 1, 0)
+	titleLbl.Position = UDim2.fromOffset(10, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.Text = "Active Engine"
+	titleLbl.TextSize = 10
+	titleLbl.TextColor3 = Theme.TextMuted
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.ZIndex = 37
+	titleLbl.Parent = titleRow
+	UIHelpers.fitText(titleLbl, 8, 10)
+
+	local modeLbl = Instance.new("TextLabel")
+	modeLbl.AnchorPoint = Vector2.new(1, 0.5)
+	modeLbl.Position = UDim2.new(1, 0, 0.5, 0)
+	modeLbl.Size = UDim2.new(0.45, 0, 1, 0)
+	modeLbl.BackgroundTransparency = 1
+	modeLbl.Font = Enum.Font.Code
+	modeLbl.Text = "LOCAL VORTEX"
+	modeLbl.TextSize = 10
+	modeLbl.TextColor3 = Theme.Champagne
+	modeLbl.TextXAlignment = Enum.TextXAlignment.Right
+	modeLbl.ZIndex = 37
+	modeLbl.Parent = titleRow
+	UIHelpers.fitText(modeLbl, 8, 10)
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, 0, 0, 32)
+	track.BackgroundColor3 = Theme.AmoledBlack
+	track.BackgroundTransparency = 0.20
+	track.ClipsDescendants = true
+	track.BorderSizePixel = 0
+	track.LayoutOrder = 2
+	track.ZIndex = 37
+	track.Parent = card
+	UIHelpers.addCorner(track, UDim.new(0, 10))
+
+	local pill = Instance.new("Frame")
+	pill.Size = UDim2.new(0.5, -4, 1, -6)
+	pill.Position = UDim2.new(0, 3, 0, 3)
+	pill.BackgroundColor3 = Color3.new(1, 1, 1)
+	pill.BorderSizePixel = 0
+	pill.ZIndex = 38
+	pill.Parent = track
+	UIHelpers.addCorner(pill, UDim.new(0, 8))
+	UIHelpers.addMaroonGradient(pill, 0, Theme.BloodRed)
+
+	local function makeEngineBtn(name, xScale, text)
+		local b = Instance.new("TextButton")
+		b.Name = name
+		b.Size = UDim2.new(0.5, 0, 1, 0)
+		b.Position = UDim2.new(xScale, 0, 0, 0)
+		b.BackgroundTransparency = 1
+		b.Font = Enum.Font.GothamBold
+		b.Text = text
+		b.TextSize = 10
+		b.TextColor3 = Theme.TextMuted
+		b.AutoButtonColor = false
+		b.ZIndex = 39
+		b.Parent = track
+		local bPad = Instance.new("UIPadding")
+		bPad.PaddingLeft = UDim.new(0, 6)
+		bPad.PaddingRight = UDim.new(0, 6)
+		bPad.Parent = b
+		UIHelpers.fitText(b, 8, 10)
+		return b
+	end
+
+	local vortexBtn = makeEngineBtn("Engine_Vortex", 0, "Local (Vortex)")
+	local sfBtn = makeEngineBtn("Engine_Stockfish", 0.5, "Stockfish")
+
+	local function refresh(instant)
+		local isSf = (Config.engineMode == "Stockfish")
+		modeLbl.Text = isSf and "REMOTE STOCKFISH" or "LOCAL VORTEX"
+		local targetPos = isSf and UDim2.new(0.5, 1, 0, 3) or UDim2.new(0, 3, 0, 3)
+		local vCol = isSf and Theme.TextMuted or Color3.new(1, 1, 1)
+		local sCol = isSf and Color3.new(1, 1, 1) or Theme.TextMuted
+		if instant then
+			pill.Position = targetPos
+			vortexBtn.TextColor3 = vCol
+			sfBtn.TextColor3 = sCol
+		else
+			UIHelpers.tween(pill, Tweens.QUINT_FAST, { Position = targetPos }, "pos")
+			UIHelpers.tween(vortexBtn, Tweens.QUART_FAST, { TextColor3 = vCol }, "col")
+			UIHelpers.tween(sfBtn, Tweens.QUART_FAST, { TextColor3 = sCol }, "col")
+		end
+	end
+
+	local function selectMode(nextMode)
+		local normalized = normalizeEngineMode(nextMode)
+		if Config.engineMode ~= normalized then
+			Config.engineMode = normalized
+			refresh(false)
+			Runtime.onEngineConfigChanged()
+			if onModeChanged then
+				onModeChanged(normalized)
+			end
+			scheduleAutoSave()
+		end
+	end
+
+	UIHelpers.bindSafeTap(vortexBtn, function()
+		selectMode("Vortex")
+	end)
+	UIHelpers.bindSafeTap(sfBtn, function()
+		selectMode("Stockfish")
+	end)
+
+	refresh(true)
+	return card
+end
+
+local function buildStockfishSettingsCard(parent, layoutOrder)
+	local card = Instance.new("Frame")
+	card.Name = "StockfishSettingsCard"
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = Theme.CardBg
+	card.BackgroundTransparency = 0.14
+	card.ClipsDescendants = true
+	card.LayoutOrder = layoutOrder
+	card.ZIndex = 36
+	card.Parent = parent
+	UIHelpers.addCorner(card, UDim.new(0, 14))
+	UIHelpers.addGradientStroke(card, 1, 0.25, 25, Theme.CardBorder, Theme.IslandBorder, Theme.CardBorder)
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.PaddingTop = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.Parent = card
+
+	local list = Instance.new("UIListLayout")
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 8)
+	list.Parent = card
+
+	local headerRow = Instance.new("Frame")
+	headerRow.Size = UDim2.new(1, 0, 0, 16)
+	headerRow.BackgroundTransparency = 1
+	headerRow.LayoutOrder = 1
+	headerRow.ZIndex = 37
+	headerRow.Parent = card
+
+	local pip = Instance.new("Frame")
+	pip.AnchorPoint = Vector2.new(0, 0.5)
+	pip.Position = UDim2.new(0, 0, 0.5, 0)
+	pip.Size = UDim2.fromOffset(4, 4)
+	pip.BackgroundColor3 = Theme.Champagne
+	pip.BorderSizePixel = 0
+	pip.ZIndex = 37
+	pip.Parent = headerRow
+	UIHelpers.addCorner(pip, UDim.new(1, 0))
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Size = UDim2.new(0.52, -10, 1, 0)
+	titleLbl.Position = UDim2.fromOffset(10, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.Text = "Stockfish"
+	titleLbl.TextSize = 10
+	titleLbl.TextColor3 = Theme.TextMuted
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.ZIndex = 37
+	titleLbl.Parent = headerRow
+	UIHelpers.fitText(titleLbl, 8, 10)
+
+	local ceilingLbl = Instance.new("TextLabel")
+	ceilingLbl.AnchorPoint = Vector2.new(1, 0.5)
+	ceilingLbl.Position = UDim2.new(1, 0, 0.5, 0)
+	ceilingLbl.Size = UDim2.new(0.48, 0, 1, 0)
+	ceilingLbl.BackgroundTransparency = 1
+	ceilingLbl.Font = Enum.Font.Code
+	ceilingLbl.TextSize = 9
+	ceilingLbl.TextColor3 = Theme.Champagne
+	ceilingLbl.TextXAlignment = Enum.TextXAlignment.Right
+	ceilingLbl.ZIndex = 37
+	ceilingLbl.Parent = headerRow
+	UIHelpers.fitText(ceilingLbl, 8, 9)
+
+	local function refreshSummary()
+		ceilingLbl.Text = string.format("D%d · %s", Config.stockfishDepth, formatThinkTime(Config.stockfishMovetime))
+	end
+
+	-- Apply depth/think-time changes to the engine only after the slider settles.
+	local applyToken = 0
+	local function scheduleEngineApply()
+		applyToken += 1
+		local token = applyToken
+		task.delay(0.7, function()
+			if token ~= applyToken or Runtime.IsDestroyed then
+				return
+			end
+			local applied = sfSettings()
+			if applied.depth ~= Config.stockfishDepth or applied.movetime ~= Config.stockfishMovetime then
+				applied.depth = Config.stockfishDepth
+				applied.movetime = Config.stockfishMovetime
+				Runtime.onEngineConfigChanged()
+			end
+		end)
+	end
+
+	buildNumericSliderRow(card, 2, "Search Depth (1-50)", STOCKFISH_MIN_DEPTH, STOCKFISH_MAX_DEPTH, 1, function(v)
+		return string.format("Depth %d", v)
+	end, function()
+		return Config.stockfishDepth
+	end, function(v)
+		sfSettings()
+		Config.stockfishDepth = normalizeStockfishDepth(v)
+	end, function()
+		refreshSummary()
+		scheduleEngineApply()
+	end)
+
+	buildNumericSliderRow(card, 3, "Think Time (0.05-50 s)", 1, #THINK_TIME_PRESETS, 1, function(i)
+		return formatThinkTime(THINK_TIME_PRESETS[math.clamp(math.round(i), 1, #THINK_TIME_PRESETS)])
+	end, function()
+		return nearestThinkTimeIndex(Config.stockfishMovetime)
+	end, function(i)
+		sfSettings()
+		Config.stockfishMovetime = THINK_TIME_PRESETS[math.clamp(math.round(i), 1, #THINK_TIME_PRESETS)]
+	end, function()
+		refreshSummary()
+		scheduleEngineApply()
+	end)
+
+	local healthRow = Instance.new("Frame")
+	healthRow.Size = UDim2.new(1, 0, 0, 24)
+	healthRow.BackgroundColor3 = Theme.AmoledBlack
+	healthRow.BackgroundTransparency = 0.22
+	healthRow.ClipsDescendants = true
+	healthRow.LayoutOrder = 5
+	healthRow.ZIndex = 37
+	healthRow.Parent = card
+	UIHelpers.addCorner(healthRow, UDim.new(0, 8))
+	UIHelpers.addStroke(healthRow, Theme.BorderMuted, 1, 0.35)
+
+	local hostLbl = Instance.new("TextLabel")
+	hostLbl.Position = UDim2.fromOffset(8, 0)
+	hostLbl.Size = UDim2.new(1, -68, 1, 0)
+	hostLbl.BackgroundTransparency = 1
+	hostLbl.Font = Enum.Font.Code
+	hostLbl.Text = STOCKFISH_HOST
+	hostLbl.TextSize = 9
+	hostLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	hostLbl.TextColor3 = Theme.TextMuted
+	hostLbl.TextXAlignment = Enum.TextXAlignment.Left
+	hostLbl.ZIndex = 38
+	hostLbl.Parent = healthRow
+	UIHelpers.fitText(hostLbl, 7, 9)
+
+	local pingBtn = Instance.new("TextButton")
+	pingBtn.Name = "StockfishHealthButton"
+	pingBtn.AnchorPoint = Vector2.new(1, 0.5)
+	pingBtn.Position = UDim2.new(1, -4, 0.5, 0)
+	pingBtn.Size = UDim2.fromOffset(56, 18)
+	pingBtn.BackgroundColor3 = Theme.CloseBg
+	pingBtn.Font = Enum.Font.GothamBold
+	pingBtn.Text = "Check"
+	pingBtn.TextSize = 9
+	pingBtn.TextColor3 = Theme.Champagne
+	pingBtn.AutoButtonColor = false
+	pingBtn.ZIndex = 39
+	pingBtn.Parent = healthRow
+	local pingPad = Instance.new("UIPadding")
+	pingPad.PaddingLeft = UDim.new(0, 3)
+	pingPad.PaddingRight = UDim.new(0, 3)
+	pingPad.Parent = pingBtn
+	UIHelpers.fitText(pingBtn, 7, 9)
+	UIHelpers.addCorner(pingBtn, UDim.new(0, 6))
+	UIHelpers.addStroke(pingBtn, Theme.CloseBorder, 1, 0.1)
+
+	local pingBusy = false
+	UIHelpers.bindSafeTap(pingBtn, function()
+		if pingBusy then
+			return
+		end
+		pingBusy = true
+		pingBtn.Text = "..."
+		hostLbl.Text = "Checking /health..."
+		Runtime.checkStockfishHealth(function(okHealth, labelText)
+			pingBusy = false
+			if Runtime.IsDestroyed then
+				return
+			end
+			pingBtn.Text = okHealth and "OK" or "Retry"
+			hostLbl.Text = labelText or (okHealth and "Stockfish Online" or "Unreachable")
+			hostLbl.TextColor3 = okHealth and Theme.Champagne or Theme.SubtitleCoral
+		end)
+	end)
+
+	refreshSummary()
+	return card
+end
+
+local function buildSettingsTabContent(settingsPage, onEngineSwitched)
+	local vortexCard
+	local stockfishCard
+
+	local function syncEngineCards()
+		local isSf = (Config.engineMode == "Stockfish")
+		if vortexCard then
+			vortexCard.Visible = not isSf
+		end
+		if stockfishCard then
+			stockfishCard.Visible = isSf
+		end
+		if onEngineSwitched then
+			onEngineSwitched()
+		end
+	end
+
+	buildEngineSwitcherCard(settingsPage, 1, function()
+		syncEngineCards()
+	end)
+	vortexCard = buildEngineRatingCard(settingsPage, 2)
+	stockfishCard = buildStockfishSettingsCard(settingsPage, 3)
+	buildCheckboxButton(settingsPage, UDim2.new(1, 0, 0, 34), nil, 4, "Auto Save Settings", Config.autoSave, function(enabled)
+		Config.autoSave = enabled
+		saveSettingsImmediate()
+	end)
+	syncEngineCards()
 end
 
 local function buildDynamicIsland()
-	local COLLAPSED_SIZE = UDim2.fromOffset(132, 36)
-	local COLLAPSED_RADIUS = UDim.new(0, 18)
+	-- The collapsed pill is 15% smaller than the original 132x36 layout.
+	local COLLAPSED_SIZE = UDim2.fromOffset(112.2, 30.6)
+	local COLLAPSED_RADIUS = UDim.new(0, 15.3)
 	local EXPANDED_RADIUS = UDim.new(0, 22)
-
-	local function getExpandedSize()
-		local vp = UIHelpers.getViewportSize()
-		local maxW = math.max(248, vp.X - 24)
-		local maxH = math.max(180, vp.Y - 24)
-		return UDim2.fromOffset(math.min(344, maxW), math.min(752, maxH))
-	end
+	-- Expanded width is intentionally fixed; only the height follows content.
+	local EXPANDED_WIDTH = 344
 
 	local Island = Instance.new("Frame")
 	Island.Name = "DynamicIsland"
 	Island.AnchorPoint = Vector2.new(0.5, 0)
-	Island.Position = UDim2.new(0.5, 0, 0, 12)
+	Island.Position = UDim2.new(0.5, 0, 0, UIHelpers.getIslandTopOffset())
 	Island.Size = COLLAPSED_SIZE
 	Island.BackgroundColor3 = Theme.AmoledBlack
 	Island.BackgroundTransparency = 0.14
@@ -2181,7 +3008,7 @@ local function buildDynamicIsland()
 	local IslandGlowCorner = IslandGlow:FindFirstChildOfClass("UICorner")
 
 	local CollapsedHitbox = Instance.new("TextButton")
-	CollapsedHitbox.Name = "CollapsedPill"
+	CollapsedHitbox.Name = "DynamicIslandButton"
 	CollapsedHitbox.Size = UDim2.fromScale(1, 1)
 	CollapsedHitbox.BackgroundTransparency = 1
 	CollapsedHitbox.Text = ""
@@ -2197,17 +3024,52 @@ local function buildDynamicIsland()
 	CollapsedHoverFill.Parent = CollapsedHitbox
 	UIHelpers.addCorner(CollapsedHoverFill, COLLAPSED_RADIUS)
 
-	local CollapsedLabel = Instance.new("TextLabel")
-	CollapsedLabel.Name = "TeamAkiLabel"
-	CollapsedLabel.Size = UDim2.fromScale(1, 1)
-	CollapsedLabel.BackgroundTransparency = 1
-	CollapsedLabel.Font = Enum.Font.GothamBold
-	CollapsedLabel.Text = "TEAM AKI"
-	CollapsedLabel.TextSize = 12
-	CollapsedLabel.TextColor3 = Theme.TextPrimary
-	CollapsedLabel.TextTransparency = 0
-	CollapsedLabel.ZIndex = 33
-	CollapsedLabel.Parent = CollapsedHitbox
+	-- One shared title instance morphs from the collapsed pill into the
+	-- expanded header. Its font is 1.4x the previous collapsed/header sizes.
+	-- Both title states are 10% smaller than the previous 17/20 px sizes.
+	local COLLAPSED_TITLE_SIZE = 15.3
+	local EXPANDED_TITLE_FONT_SIZE = 18
+	local titleWidth = 96
+	if Services.TextService then
+		local ok, bounds = pcall(function()
+			return Services.TextService:GetTextSize(
+				"TEAM AKI",
+				Enum.Font.GothamBold,
+				EXPANDED_TITLE_FONT_SIZE,
+				Vector2.new(240, 32)
+			)
+		end)
+		if ok and typeof(bounds) == "Vector2" then
+			titleWidth = math.ceil(bounds.X + 8)
+		end
+	end
+	-- Anchor the compact title by its true center so it remains optically
+	-- centered even when the measured text width changes slightly by device.
+	-- Keep the title's X/Y coordinates in pixel offsets in both states.
+	-- Scale-based coordinates drift while the island's width and height animate.
+	local collapsedTitlePosition = UDim2.fromOffset(COLLAPSED_SIZE.X.Offset / 2, COLLAPSED_SIZE.Y.Offset / 2)
+	local collapsedTitleSize = UDim2.fromOffset(titleWidth, COLLAPSED_SIZE.Y.Offset)
+
+	local MorphTitle = Instance.new("TextLabel")
+	MorphTitle.Name = "TeamAkiMorphTitle"
+	MorphTitle.AnchorPoint = Vector2.new(0.5, 0.5)
+	MorphTitle.Position = collapsedTitlePosition
+	MorphTitle.Size = collapsedTitleSize
+	MorphTitle.BackgroundTransparency = 1
+	MorphTitle.Font = Enum.Font.GothamBold
+	MorphTitle.Text = "TEAM AKI"
+	MorphTitle.TextSize = COLLAPSED_TITLE_SIZE
+	MorphTitle.TextColor3 = Theme.TextPrimary
+	MorphTitle.TextTransparency = 0
+	MorphTitle.TextStrokeTransparency = 1
+	MorphTitle.TextScaled = false
+	MorphTitle.TextWrapped = false
+	MorphTitle.Visible = true
+	MorphTitle.TextXAlignment = Enum.TextXAlignment.Center
+	MorphTitle.TextYAlignment = Enum.TextYAlignment.Center
+	MorphTitle.TextTruncate = Enum.TextTruncate.AtEnd
+	MorphTitle.ZIndex = 60
+	MorphTitle.Parent = Island
 
 	local ExpandedPanel = Instance.new("Frame")
 	ExpandedPanel.Name = "ExpandedConfigPanel"
@@ -2220,23 +3082,144 @@ local function buildDynamicIsland()
 	ExpandedPanel.Parent = Island
 	UIHelpers.addCorner(ExpandedPanel, EXPANDED_RADIUS)
 
-	local ExpandedScale = Instance.new("UIScale")
-	ExpandedScale.Scale = 0.92
-	ExpandedScale.Parent = ExpandedPanel
+	-- CanvasGroup fades every expanded child together, preventing the title,
+	-- close button, and tab/body controls from popping in or out independently.
+	local PanelContent = Instance.new("CanvasGroup")
+	PanelContent.Name = "ExpandedContentGroup"
+	PanelContent.Size = UDim2.fromScale(1, 1)
+	PanelContent.BackgroundTransparency = 1
+	PanelContent.ClipsDescendants = true
+	PanelContent.GroupTransparency = 1
+	PanelContent.ZIndex = 34
+	PanelContent.Parent = ExpandedPanel
 
-	local MorphVeil = Instance.new("Frame")
-	MorphVeil.Name = "MorphVeil"
-	MorphVeil.Size = UDim2.fromScale(1, 1)
-	MorphVeil.BackgroundColor3 = Theme.AmoledBlack
-	MorphVeil.BackgroundTransparency = 1
-	MorphVeil.BorderSizePixel = 0
-	MorphVeil.Visible = false
-	MorphVeil.ZIndex = 48
-	MorphVeil.Parent = ExpandedPanel
-	UIHelpers.addCorner(MorphVeil, EXPANDED_RADIUS)
+	local ExpandedScale = Instance.new("UIScale")
+	ExpandedScale.Scale = 1
+	ExpandedScale.Parent = PanelContent
 
 	local ScrollBody
+	local ScrollContent
+	local PagesHost
 	local CollapseBtn
+	local ControlsPage
+	local SettingsPage
+	local AutoPage
+	local hasStopSelectorVisible = nil
+	local activeTab = "controls"
+	local isIslandExpanded = false
+	local morphGeneration = 0
+	local expandedSizeSyncToken = 0
+	local tabTransitionToken = 0
+
+	local function getAvailableExpandedHeight()
+		-- The ScreenGui uses ScreenInsets.None and the island starts at 40 px,
+		-- so calculate the real remaining viewport height from that same origin.
+		-- Keep a small bottom safety gap so the island never touches the screen edge.
+		local viewport = UIHelpers.getViewportSize()
+		local top = math.max(0, UIHelpers.getIslandTopOffset())
+		local bottomGap = 14
+		return math.max(96, math.floor(viewport.Y - top - bottomGap))
+	end
+
+	local function getExpandedSize()
+		-- Pages overlap inside PagesHost. A page fading out can never contribute
+		-- extra height to the active page or alter its scroll canvas.
+		local targetW = EXPANDED_WIDTH
+		local activePage = (activeTab == "auto" and AutoPage)
+			or (activeTab == "settings" and SettingsPage)
+			or ControlsPage
+		local pageLayout = activePage and activePage:FindFirstChildOfClass("UIListLayout")
+		local contentH = pageLayout and pageLayout.AbsoluteContentSize.Y or 0
+
+		-- First-frame fallback only; real layout changes are observed below.
+		if contentH <= 0 then
+			if activeTab == "settings" then
+				contentH = (Config.engineMode == "Stockfish" and 470 or 346) - 114
+			elseif activeTab == "auto" then
+				contentH = 34 + 44 + 44 + 18
+			else
+				contentH = ((hasStopSelectorVisible and hasStopSelectorVisible()) and 659 or 623) - 114
+			end
+		end
+		contentH = math.max(0, math.ceil(contentH))
+
+		-- Use one measured content height for the page host, panel content, and
+		-- ScrollingFrame canvas; do not depend on AutomaticCanvasSize timing.
+		local canvasContentH = contentH + 24 -- UIPadding top 10 + bottom 14
+		if PagesHost then
+			PagesHost.Size = UDim2.new(1, 0, 0, contentH)
+		end
+		for _, page in ipairs({ ControlsPage, AutoPage, SettingsPage }) do
+			if page then
+				page.Size = UDim2.new(1, 0, 0, contentH)
+			end
+		end
+		if ScrollContent then
+			ScrollContent.Size = UDim2.new(1, 0, 0, canvasContentH)
+		end
+		if ScrollBody then
+			ScrollBody.CanvasSize = UDim2.fromOffset(0, canvasContentH)
+		end
+
+		local desiredH = math.max(180, math.ceil(94 + canvasContentH))
+		local availableH = getAvailableExpandedHeight()
+		local needsScrolling = desiredH > availableH
+		local targetH = math.min(desiredH, availableH)
+
+		if ScrollBody then
+			ScrollBody.ScrollingDirection = Enum.ScrollingDirection.Y
+			ScrollBody.ScrollingEnabled = needsScrolling
+			ScrollBody.ClipsDescendants = needsScrolling
+			ScrollBody.ScrollBarThickness = needsScrolling and 3 or 0
+			ScrollBody.ScrollBarImageTransparency = needsScrolling and 0.28 or 1
+			pcall(function()
+				ScrollBody.ScrollBarInset = needsScrolling and Enum.ScrollBarInset.ScrollBar or Enum.ScrollBarInset.None
+			end)
+			local maxCanvasY = math.max(0, canvasContentH - ScrollBody.AbsoluteSize.Y)
+			ScrollBody.CanvasPosition = Vector2.new(0, math.clamp(ScrollBody.CanvasPosition.Y, 0, maxCanvasY))
+		end
+
+		return UDim2.fromOffset(targetW, targetH)
+	end
+
+	local function syncExpandedIslandSize(instant)
+		if not isIslandExpanded then
+			expandedSizeSyncToken += 1
+			return
+		end
+
+		expandedSizeSyncToken += 1
+		local syncToken = expandedSizeSyncToken
+		local function applySize()
+			if Runtime.IsDestroyed or not isIslandExpanded or syncToken ~= expandedSizeSyncToken then
+				return
+			end
+			local targetSize = getExpandedSize()
+			if instant then
+				UIHelpers.cancelTween(Island, "size")
+				Island.Size = targetSize
+			else
+				UIHelpers.tween(Island, TweenInfo.new(0.42, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { Size = targetSize }, "size")
+			end
+		end
+
+		if instant then
+			applySize()
+		else
+			-- Allow visibility, AutomaticSize, and UIListLayout to settle across
+			-- multiple frames before measuring the newly selected page.
+			task.defer(function()
+				RunService.Heartbeat:Wait()
+				RunService.Heartbeat:Wait()
+				RunService.Heartbeat:Wait()
+				applySize()
+			end)
+		end
+	end
+
+	UIHelpers.bindCameraViewport(function()
+		syncExpandedIslandSize(false)
+	end)
 
 	do
 		local HeaderGlow = Instance.new("Frame")
@@ -2246,7 +3229,7 @@ local function buildDynamicIsland()
 		HeaderGlow.BackgroundTransparency = 0
 		HeaderGlow.BorderSizePixel = 0
 		HeaderGlow.ZIndex = 34
-		HeaderGlow.Parent = ExpandedPanel
+		HeaderGlow.Parent = PanelContent
 		UIHelpers.addCorner(HeaderGlow, UDim.new(0, 18))
 		local glowGrad = Instance.new("UIGradient")
 		glowGrad.Transparency = NumberSequence.new({
@@ -2261,23 +3244,14 @@ local function buildDynamicIsland()
 		HeaderBar.Size = UDim2.new(1, 0, 0, 54)
 		HeaderBar.BackgroundTransparency = 1
 		HeaderBar.ZIndex = 36
-		HeaderBar.Parent = ExpandedPanel
+		HeaderBar.Parent = PanelContent
 
-		local HeaderTitle = Instance.new("TextLabel")
-		HeaderTitle.Size = UDim2.new(1, -96, 0, 18)
-		HeaderTitle.Position = UDim2.fromOffset(16, 11)
-		HeaderTitle.BackgroundTransparency = 1
-		HeaderTitle.Font = Enum.Font.GothamBold
-		HeaderTitle.Text = "TEAM AKI"
-		HeaderTitle.TextSize = 14
-		HeaderTitle.TextColor3 = Theme.TextPrimary
-		HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
-		HeaderTitle.ZIndex = 37
-		HeaderTitle.Parent = HeaderBar
+		-- TEAM AKI is rendered by MorphTitle, a single shared element above
+		-- the panel. It moves/scales into this header position during the tween.
 
 		local HeaderDot = Instance.new("Frame")
 		HeaderDot.Size = UDim2.fromOffset(4, 4)
-		HeaderDot.Position = UDim2.fromOffset(16, 35)
+		HeaderDot.Position = UDim2.fromOffset(20, 35)
 		HeaderDot.BackgroundColor3 = Theme.Champagne
 		HeaderDot.BorderSizePixel = 0
 		HeaderDot.ZIndex = 37
@@ -2285,8 +3259,8 @@ local function buildDynamicIsland()
 		UIHelpers.addCorner(HeaderDot, UDim.new(1, 0))
 
 		local HeaderSubtitle = Instance.new("TextLabel")
-		HeaderSubtitle.Size = UDim2.new(1, -104, 0, 14)
-		HeaderSubtitle.Position = UDim2.fromOffset(25, 30)
+		HeaderSubtitle.Size = UDim2.new(1, -116, 0, 14)
+		HeaderSubtitle.Position = UDim2.fromOffset(29, 30)
 		HeaderSubtitle.BackgroundTransparency = 1
 		HeaderSubtitle.Font = Enum.Font.GothamMedium
 		HeaderSubtitle.Text = "Rochess Configuration"
@@ -2295,20 +3269,24 @@ local function buildDynamicIsland()
 		HeaderSubtitle.TextXAlignment = Enum.TextXAlignment.Left
 		HeaderSubtitle.ZIndex = 37
 		HeaderSubtitle.Parent = HeaderBar
+		UIHelpers.fitText(HeaderSubtitle, 8, 10)
 
 		CollapseBtn = Instance.new("TextButton")
 		CollapseBtn.Name = "CollapseButton"
 		CollapseBtn.AnchorPoint = Vector2.new(1, 0.5)
-		CollapseBtn.Position = UDim2.new(1, -16, 0.5, 0)
-		CollapseBtn.Size = UDim2.fromOffset(54, 24)
+		-- 10% larger than the previous 54x24 close control. Keep a matching
+		-- 20 px outer inset and align its center with the title centerline.
+		CollapseBtn.Position = UDim2.new(1, -20, 0, 17)
+		CollapseBtn.Size = UDim2.fromOffset(59.4, 26.4)
 		CollapseBtn.BackgroundColor3 = Theme.CloseBg
 		CollapseBtn.Font = Enum.Font.GothamBold
 		CollapseBtn.Text = "Close"
-		CollapseBtn.TextSize = 11
+		CollapseBtn.TextSize = 12.1
 		CollapseBtn.TextColor3 = Theme.TextPrimary
 		CollapseBtn.AutoButtonColor = false
 		CollapseBtn.ZIndex = 37
 		CollapseBtn.Parent = HeaderBar
+		UIHelpers.fitText(CollapseBtn, 9.9, 12.1)
 		UIHelpers.addCorner(CollapseBtn, UDim.new(1, 0))
 		UIHelpers.addStroke(CollapseBtn, Theme.CloseBorder, 1, 0)
 
@@ -2318,23 +3296,93 @@ local function buildDynamicIsland()
 		HeaderDivider.BackgroundColor3 = Theme.HeaderDivider
 		HeaderDivider.BorderSizePixel = 0
 		HeaderDivider.ZIndex = 36
-		HeaderDivider.Parent = ExpandedPanel
+		HeaderDivider.Parent = PanelContent
+
+		local NavBar = Instance.new("Frame")
+		NavBar.Name = "PanelTabBar"
+		NavBar.Position = UDim2.fromOffset(16, 60)
+		NavBar.Size = UDim2.new(1, -32, 0, 28)
+		NavBar.BackgroundColor3 = Theme.AmoledBlack
+		NavBar.BackgroundTransparency = 0.22
+		NavBar.ClipsDescendants = true
+		NavBar.BorderSizePixel = 0
+		NavBar.ZIndex = 36
+		NavBar.Parent = PanelContent
+		UIHelpers.addCorner(NavBar, UDim.new(0, 10))
+		UIHelpers.addStroke(NavBar, Theme.CardBorder, 1, 0.25)
+
+		local NavPill = Instance.new("Frame")
+		NavPill.Size = UDim2.new(1 / 3, -4, 1, -6)
+		NavPill.Position = UDim2.new(0, 3, 0, 3)
+		NavPill.BackgroundColor3 = Color3.new(1, 1, 1)
+		NavPill.BorderSizePixel = 0
+		NavPill.ZIndex = 37
+		NavPill.Parent = NavBar
+		UIHelpers.addCorner(NavPill, UDim.new(0, 8))
+		UIHelpers.addMaroonGradient(NavPill, 0, Theme.BloodRed)
+
+		local ControlsTabBtn = Instance.new("TextButton")
+		ControlsTabBtn.Name = "Tab_Controls"
+		ControlsTabBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
+		ControlsTabBtn.BackgroundTransparency = 1
+		ControlsTabBtn.Font = Enum.Font.GothamBold
+		ControlsTabBtn.Text = "Controls"
+		ControlsTabBtn.TextSize = 11
+		ControlsTabBtn.TextColor3 = Color3.new(1, 1, 1)
+		ControlsTabBtn.AutoButtonColor = false
+		ControlsTabBtn.ZIndex = 38
+		ControlsTabBtn.Parent = NavBar
+		UIHelpers.fitText(ControlsTabBtn, 9, 11)
+
+		local AutoTabBtn = Instance.new("TextButton")
+		AutoTabBtn.Name = "Tab_Auto"
+		AutoTabBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
+		AutoTabBtn.Position = UDim2.new(1 / 3, 0, 0, 0)
+		AutoTabBtn.BackgroundTransparency = 1
+		AutoTabBtn.Font = Enum.Font.GothamBold
+		AutoTabBtn.Text = "Auto"
+		AutoTabBtn.TextSize = 11
+		AutoTabBtn.TextColor3 = Theme.TextMuted
+		AutoTabBtn.AutoButtonColor = false
+		AutoTabBtn.ZIndex = 38
+		AutoTabBtn.Parent = NavBar
+		UIHelpers.fitText(AutoTabBtn, 9, 11)
+
+		local SettingsTabBtn = Instance.new("TextButton")
+		SettingsTabBtn.Name = "Tab_Settings"
+		SettingsTabBtn.Size = UDim2.new(1 / 3, 0, 1, 0)
+		SettingsTabBtn.Position = UDim2.new(2 / 3, 0, 0, 0)
+		SettingsTabBtn.BackgroundTransparency = 1
+		SettingsTabBtn.Font = Enum.Font.GothamBold
+		SettingsTabBtn.Text = "Settings"
+		SettingsTabBtn.TextSize = 11
+		SettingsTabBtn.TextColor3 = Theme.TextMuted
+		SettingsTabBtn.AutoButtonColor = false
+		SettingsTabBtn.ZIndex = 38
+		SettingsTabBtn.Parent = NavBar
+		UIHelpers.fitText(SettingsTabBtn, 9, 11)
 
 		ScrollBody = Instance.new("ScrollingFrame")
 		ScrollBody.Name = "ControlsScroll"
-		ScrollBody.Position = UDim2.fromOffset(0, 55)
-		ScrollBody.Size = UDim2.new(1, 0, 1, -55)
+		ScrollBody.Position = UDim2.fromOffset(0, 94)
+		ScrollBody.Size = UDim2.new(1, 0, 1, -94)
 		ScrollBody.BackgroundTransparency = 1
 		ScrollBody.BorderSizePixel = 0
-		ScrollBody.ClipsDescendants = true
-		ScrollBody.ScrollBarThickness = 2
+		-- Prefer a full-height, non-scrolling body. getExpandedSize() enables
+		-- scrolling only when the full natural page height exceeds the viewport.
+		ScrollBody.ClipsDescendants = false
+		ScrollBody.ScrollingEnabled = false
+		ScrollBody.ScrollBarThickness = 0
+		pcall(function()
+			ScrollBody.ScrollBarInset = Enum.ScrollBarInset.ScrollBar
+		end)
 		ScrollBody.ScrollBarImageColor3 = Theme.BloodRed
-		ScrollBody.ScrollBarImageTransparency = 0.35
+		ScrollBody.ScrollBarImageTransparency = 1
 		ScrollBody.CanvasSize = UDim2.fromOffset(0, 0)
-		ScrollBody.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		ScrollBody.AutomaticCanvasSize = Enum.AutomaticSize.None
 		ScrollBody.ScrollingDirection = Enum.ScrollingDirection.Y
 		ScrollBody.ZIndex = 35
-		ScrollBody.Parent = ExpandedPanel
+		ScrollBody.Parent = PanelContent
 		Runtime.activeScrollBody = ScrollBody
 
 		local lastTrackedCanvasY = 0
@@ -2346,28 +3394,136 @@ local function buildDynamicIsland()
 			end
 		end))
 
+		-- Regular Frame wrapper so UIPadding subtracts Left+Right reliably (ScrollingFrame UIPadding does not shrink Scale=1 children in Roblox)
+		ScrollContent = Instance.new("Frame")
+		ScrollContent.Name = "ScrollContent"
+		ScrollContent.Position = UDim2.fromOffset(0, 0)
+		ScrollContent.Size = UDim2.new(1, 0, 0, 24)
+		ScrollContent.AutomaticSize = Enum.AutomaticSize.None
+		ScrollContent.BackgroundTransparency = 1
+		ScrollContent.ClipsDescendants = false
+		ScrollContent.ZIndex = 35
+		ScrollContent.Parent = ScrollBody
+
 		local BodyPadding = Instance.new("UIPadding")
-		BodyPadding.PaddingLeft = UDim.new(0, 14)
-		BodyPadding.PaddingRight = UDim.new(0, 16)
-		BodyPadding.PaddingTop = UDim.new(0, 12)
+		BodyPadding.PaddingLeft = UDim.new(0, 18)
+		BodyPadding.PaddingRight = UDim.new(0, 18)
+		BodyPadding.PaddingTop = UDim.new(0, 10)
 		BodyPadding.PaddingBottom = UDim.new(0, 14)
-		BodyPadding.Parent = ScrollBody
+		BodyPadding.Parent = ScrollContent
 
-		local BodyLayout = Instance.new("UIListLayout")
-		BodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
-		BodyLayout.Padding = UDim.new(0, 10)
-		BodyLayout.Parent = ScrollBody
-	end
+		-- One explicit-height host contains all pages at the same origin. This
+		-- lets the fade animate while only the selected page controls vertical size.
+		PagesHost = Instance.new("Frame")
+		PagesHost.Name = "TabPagesHost"
+		PagesHost.Position = UDim2.fromOffset(0, 0)
+		PagesHost.Size = UDim2.new(1, 0, 0, 0)
+		PagesHost.BackgroundTransparency = 1
+		PagesHost.ClipsDescendants = false
+		PagesHost.ZIndex = 35
+		PagesHost.Parent = ScrollContent
 
-	-- Row 1: 2-Column Toggles (Move Helper | Helper GUI)
-	do
+		local function makeTabPage(name, visible)
+			local page = Instance.new("CanvasGroup")
+			page.Name = name
+			page.Position = UDim2.fromOffset(0, 0)
+			page.Size = UDim2.new(1, 0, 0, 0)
+			page.AutomaticSize = Enum.AutomaticSize.None
+			page.BackgroundTransparency = 1
+			page.GroupTransparency = visible and 0 or 1
+			page.Visible = visible
+			page.ZIndex = 35
+			page.Parent = PagesHost
+			local lay = Instance.new("UIListLayout")
+			lay.SortOrder = Enum.SortOrder.LayoutOrder
+			lay.Padding = UDim.new(0, 9)
+			lay.Parent = page
+			trackConnection(lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+				local pageKey = name == "AutoTabPage" and "auto"
+					or (name == "SettingsTabPage" and "settings" or "controls")
+				if isIslandExpanded and activeTab == pageKey then
+					syncExpandedIslandSize(false)
+				end
+			end))
+			return page
+		end
+
+		ControlsPage = makeTabPage("ControlsTabPage", true)
+		AutoPage = makeTabPage("AutoTabPage", false)
+		SettingsPage = makeTabPage("SettingsTabPage", false)
+
+		local function setActiveTab(tabKey)
+			if tabKey ~= "controls" and tabKey ~= "settings" and tabKey ~= "auto" then
+				return
+			end
+			if activeTab == tabKey then
+				return
+			end
+			local previousPage = (activeTab == "auto" and AutoPage)
+				or (activeTab == "settings" and SettingsPage)
+				or ControlsPage
+			activeTab = tabKey
+			tabTransitionToken += 1
+			local transitionToken = tabTransitionToken
+			local isControls = (tabKey == "controls")
+			local isAuto = (tabKey == "auto")
+			local isSettings = (tabKey == "settings")
+			local selectedPage = isControls and ControlsPage or (isAuto and AutoPage or SettingsPage)
+			-- A fast second tab switch must not leave an old fading page visible.
+			for _, page in ipairs({ ControlsPage, AutoPage, SettingsPage }) do
+				if page ~= previousPage and page ~= selectedPage then
+					page.Visible = false
+					page.GroupTransparency = 1
+				end
+			end
+			selectedPage.Visible = true
+			if previousPage and previousPage ~= selectedPage then
+				UIHelpers.tween(previousPage, Tweens.QUART_OUT, { GroupTransparency = 1 }, "tabFade")
+				task.delay(Tweens.QUART_OUT.Time, function()
+					if not Runtime.IsDestroyed and transitionToken == tabTransitionToken and previousPage ~= selectedPage then
+						previousPage.Visible = false
+					end
+				end)
+			end
+			UIHelpers.tween(selectedPage, Tweens.QUART_OUT, { GroupTransparency = 0 }, "tabFade")
+			ScrollBody.CanvasPosition = Vector2.new(0, 0)
+
+			local tabIndex = isControls and 0 or (isAuto and 1 or 2)
+			UIHelpers.tween(NavPill, Tweens.QUINT_FAST, {
+				Position = UDim2.new(tabIndex / 3, 3 - tabIndex, 0, 3),
+			}, "pos")
+			UIHelpers.tween(ControlsTabBtn, Tweens.QUART_FAST, {
+				TextColor3 = isControls and Color3.new(1, 1, 1) or Theme.TextMuted,
+			}, "col")
+			UIHelpers.tween(SettingsTabBtn, Tweens.QUART_FAST, {
+				TextColor3 = isSettings and Color3.new(1, 1, 1) or Theme.TextMuted,
+			}, "col")
+			UIHelpers.tween(AutoTabBtn, Tweens.QUART_FAST, {
+				TextColor3 = (tabKey == "auto") and Color3.new(1, 1, 1) or Theme.TextMuted,
+			}, "col")
+			if transitionToken == tabTransitionToken then
+				syncExpandedIslandSize(false)
+			end
+		end
+
+		UIHelpers.bindSafeTap(ControlsTabBtn, function()
+			setActiveTab("controls")
+		end)
+		UIHelpers.bindSafeTap(AutoTabBtn, function()
+			setActiveTab("auto")
+		end)
+		UIHelpers.bindSafeTap(SettingsTabBtn, function()
+			setActiveTab("settings")
+		end)
+
+		-- Controls Tab: Main Toggles, Indicator Style, and Dual Color Picker
 		local TogglesGrid = Instance.new("Frame")
 		TogglesGrid.Name = "TogglesGrid"
 		TogglesGrid.Size = UDim2.new(1, 0, 0, 34)
 		TogglesGrid.BackgroundTransparency = 1
 		TogglesGrid.LayoutOrder = 1
 		TogglesGrid.ZIndex = 36
-		TogglesGrid.Parent = ScrollBody
+		TogglesGrid.Parent = ControlsPage
 
 		buildCheckboxButton(TogglesGrid, UDim2.new(0.5, -4, 1, 0), UDim2.new(0, 0, 0, 0), nil, "Move Helper", Config.moveHelper, function(enabled)
 			Config.moveHelper = enabled
@@ -2380,82 +3536,148 @@ local function buildDynamicIsland()
 			Runtime.onMoveHelperGuiToggled(enabled)
 			scheduleAutoSave()
 		end)
+
+		buildIndicatorStyleCard(ControlsPage, 2)
+		hasStopSelectorVisible = buildAppearanceCard(ControlsPage, 3, function()
+			syncExpandedIslandSize(false)
+		end)
+
+		-- Settings Tab: Engine Switcher, Engine-Specific Controls, and Auto Save
+		buildSettingsTabContent(SettingsPage, function()
+			syncExpandedIslandSize(false)
+		end)
+
+		-- Auto Tab: click-to-click execution with the same checkbox and slider
+		-- builders used throughout the existing settings UI.
+		buildCheckboxButton(AutoPage, UDim2.new(1, 0, 0, 34), nil, 1, "Auto Move", Config.autoMove, function(enabled)
+			Config.autoMove = enabled
+			Runtime.onAutoMoveToggled(enabled)
+			scheduleAutoSave()
+		end)
+
+		local minDelaySlider
+		local maxDelaySlider
+		minDelaySlider = buildNumericSliderRow(AutoPage, 2, "Minimum Delay", 100, 10000, 100, function(v)
+			return string.format("%.1f s", v / 1000)
+		end, function()
+			return Config.autoMoveMinDelayMs
+		end, function(v)
+			Config.autoMoveMinDelayMs = normalizeAutoMoveDelay(v, Config.autoMoveMinDelayMs)
+			if Config.autoMoveMinDelayMs > Config.autoMoveMaxDelayMs then
+				Config.autoMoveMaxDelayMs = Config.autoMoveMinDelayMs
+				if maxDelaySlider then
+					maxDelaySlider.refresh(true)
+				end
+			end
+		end, function()
+			scheduleAutoSave()
+		end, true)
+		maxDelaySlider = buildNumericSliderRow(AutoPage, 3, "Maximum Delay", 100, 10000, 100, function(v)
+			return string.format("%.1f s", v / 1000)
+		end, function()
+			return Config.autoMoveMaxDelayMs
+		end, function(v)
+			Config.autoMoveMaxDelayMs = normalizeAutoMoveDelay(v, Config.autoMoveMaxDelayMs)
+			if Config.autoMoveMaxDelayMs < Config.autoMoveMinDelayMs then
+				Config.autoMoveMinDelayMs = Config.autoMoveMaxDelayMs
+				if minDelaySlider then
+					minDelaySlider.refresh(true)
+				end
+			end
+		end, function()
+			scheduleAutoSave()
+		end, true)
 	end
 
-	-- Row 2: Indicator Style Card
-	buildIndicatorStyleCard(ScrollBody, 2)
-
-	-- Row 3: Arrow / Boxes Dual Color Picker & Matching Settings Card
-	buildAppearanceCard(ScrollBody, 3)
-
-	-- Row 4: Engine Strength Preset Card
-	buildEngineRatingCard(ScrollBody, 4)
-
-	-- Row 5: Auto Save Settings Row
-	buildCheckboxButton(ScrollBody, UDim2.new(1, 0, 0, 34), nil, 5, "Auto Save Settings", Config.autoSave, function(enabled)
-		Config.autoSave = enabled
-		saveSettingsImmediate()
-	end)
-
-	-- Dynamic Island Expand / Collapse Morph Logic (smooth Matte Veil crossfade eliminates snap)
-	local isIslandExpanded = false
-	local morphGeneration = 0
+	-- Synchronized shared-element transition. The same TEAM AKI label morphs
+	-- between the pill and header; CanvasGroup fades every panel child together.
+	local EXPAND_TWEEN = TweenInfo.new(0.72, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+	local COLLAPSE_TWEEN = TweenInfo.new(0.70, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+	-- The title keeps the same measured text frame and centered text alignment
+	-- in both states. Only its center point moves, avoiding the end-of-collapse
+	-- alignment snap that previously made the header appear to jump.
+	local EXPANDED_HEADER_LEFT_INSET = 20
+	local EXPANDED_TITLE_POSITION = UDim2.fromOffset(
+		EXPANDED_HEADER_LEFT_INSET + (titleWidth / 2),
+		17
+	)
+	local EXPANDED_TITLE_LAYOUT_SIZE = UDim2.fromOffset(titleWidth, 30)
 
 	local function setIslandExpanded(expand)
 		if isIslandExpanded == expand then
 			return
 		end
+
 		isIslandExpanded = expand
 		morphGeneration += 1
 		local myGen = morphGeneration
+		local tweenInfo = expand and EXPAND_TWEEN or COLLAPSE_TWEEN
+		local targetSize = expand and getExpandedSize() or COLLAPSED_SIZE
+		local targetTitlePosition = expand and EXPANDED_TITLE_POSITION or collapsedTitlePosition
+		local targetTitleSize = expand and EXPANDED_TITLE_LAYOUT_SIZE or collapsedTitleSize
+		local targetTitleTextSize = expand and EXPANDED_TITLE_FONT_SIZE or COLLAPSED_TITLE_SIZE
 
-		if expand then
-			CollapsedHitbox.Active = false
-			UIHelpers.tween(CollapsedLabel, Tweens.QUART_FAST, { TextTransparency = 1 })
-			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 1 })
+		-- Cancel only the matching property tracks. New tweens begin at the
+		-- current interpolated values, so a reversal never snaps to an endpoint.
+		UIHelpers.cancelTween(Island, "size")
+		UIHelpers.cancelTween(IslandCorner, "corner")
+		UIHelpers.cancelTween(IslandGlowCorner, "corner")
+		UIHelpers.cancelTween(PanelContent, "group")
+		UIHelpers.cancelTween(ExpandedScale, "scale")
+		UIHelpers.cancelTween(MorphTitle, "morph")
 
-			ExpandedPanel.Visible = true
-			ExpandedScale.Scale = 0.92
-			MorphVeil.Visible = true
-			MorphVeil.BackgroundTransparency = 0.08
+		ExpandedPanel.Visible = true
+		CollapsedHitbox.Visible = true
+		CollapsedHitbox.Active = false
+		UIHelpers.cancelTween(CollapsedHoverFill, "bg")
+		UIHelpers.tween(CollapsedHoverFill, tweenInfo, { BackgroundTransparency = 1 }, "bg")
 
-			local targetSize = getExpandedSize()
-			UIHelpers.tween(Island, Tweens.QUINT_OUT, { Size = targetSize })
-			UIHelpers.tween(IslandCorner, Tweens.QUINT_OUT, { CornerRadius = EXPANDED_RADIUS })
-			if IslandGlowCorner then
-				UIHelpers.tween(IslandGlowCorner, Tweens.QUINT_OUT, { CornerRadius = EXPANDED_RADIUS })
-			end
-			UIHelpers.tween(ExpandedScale, Tweens.QUINT_OUT, { Scale = 1 })
-			UIHelpers.tween(MorphVeil, Tweens.QUART_OUT, { BackgroundTransparency = 1 })
+		local sizeTween = UIHelpers.tween(Island, tweenInfo, {
+			Size = targetSize,
+			BackgroundTransparency = expand and 0.08 or 0.14,
+		}, "size")
+		UIHelpers.tween(IslandCorner, tweenInfo, {
+			CornerRadius = expand and EXPANDED_RADIUS or COLLAPSED_RADIUS,
+		}, "corner")
+		if IslandGlowCorner then
+			UIHelpers.tween(IslandGlowCorner, tweenInfo, {
+				CornerRadius = expand and EXPANDED_RADIUS or COLLAPSED_RADIUS,
+			}, "corner")
+		end
+		UIHelpers.tween(PanelContent, tweenInfo, {
+			GroupTransparency = expand and 0 or 1,
+		}, "group")
+		UIHelpers.tween(ExpandedScale, tweenInfo, {
+			Scale = 1,
+		}, "scale")
+		UIHelpers.tween(MorphTitle, tweenInfo, {
+			Position = targetTitlePosition,
+			Size = targetTitleSize,
+			TextSize = targetTitleTextSize,
+		}, "morph")
 
-			task.delay(0.22, function()
-				if not Runtime.IsDestroyed and morphGeneration == myGen and isIslandExpanded then
-					CollapsedHitbox.Visible = false
-					MorphVeil.Visible = false
+		if sizeTween then
+			sizeTween.Completed:Connect(function(playbackState)
+				if playbackState ~= Enum.PlaybackState.Completed then
+					return
 				end
-			end)
-		else
-			CollapsedHitbox.Visible = true
-			CollapsedHitbox.Active = true
-			CollapsedLabel.TextTransparency = 1
-
-			MorphVeil.Visible = true
-			MorphVeil.BackgroundTransparency = 0.92
-			UIHelpers.tween(MorphVeil, TweenInfo.new(0.14, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
-				BackgroundTransparency = 0,
-			})
-			UIHelpers.tween(ExpandedScale, Tweens.QUART_OUT, { Scale = 0.90 })
-			UIHelpers.tween(Island, Tweens.QUINT_OUT, { Size = COLLAPSED_SIZE })
-			UIHelpers.tween(IslandCorner, Tweens.QUINT_OUT, { CornerRadius = COLLAPSED_RADIUS })
-			if IslandGlowCorner then
-				UIHelpers.tween(IslandGlowCorner, Tweens.QUINT_OUT, { CornerRadius = COLLAPSED_RADIUS })
-			end
-
-			task.delay(0.14, function()
-				if not Runtime.IsDestroyed and morphGeneration == myGen and not isIslandExpanded then
+				if Runtime.IsDestroyed or morphGeneration ~= myGen or isIslandExpanded ~= expand then
+					return
+				end
+				if expand then
+					PanelContent.GroupTransparency = 0
+					ExpandedScale.Scale = 1
+					task.defer(function()
+						RunService.Heartbeat:Wait()
+						if not Runtime.IsDestroyed and morphGeneration == myGen and isIslandExpanded then
+							syncExpandedIslandSize(false)
+						end
+					end)
+				else
 					ExpandedPanel.Visible = false
-					MorphVeil.Visible = false
-					UIHelpers.tween(CollapsedLabel, Tweens.QUART_OUT, { TextTransparency = 0 })
+					PanelContent.GroupTransparency = 1
+					ExpandedScale.Scale = 1
+					CollapsedHitbox.Active = true
 				end
 			end)
 		end
@@ -2464,14 +3686,28 @@ local function buildDynamicIsland()
 	UIHelpers.bindSafeTap(CollapsedHitbox, function()
 		setIslandExpanded(true)
 	end)
+	trackConnection(CollapsedHitbox.InputBegan:Connect(function(input)
+		local isPress = input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		if isPress and not isIslandExpanded then
+			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 0.36 }, "bg")
+		end
+	end))
+	trackConnection(CollapsedHitbox.InputEnded:Connect(function(input)
+		local isPress = input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		if isPress and not isIslandExpanded then
+			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 1 }, "bg")
+		end
+	end))
 	trackConnection(CollapsedHitbox.MouseEnter:Connect(function()
 		if not isIslandExpanded then
-			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 0.60 })
+			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 0.60 }, "bg")
 		end
 	end))
 	trackConnection(CollapsedHitbox.MouseLeave:Connect(function()
 		if not isIslandExpanded then
-			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 1 })
+			UIHelpers.tween(CollapsedHoverFill, Tweens.QUART_FAST, { BackgroundTransparency = 1 }, "bg")
 		end
 	end))
 
@@ -2479,19 +3715,20 @@ local function buildDynamicIsland()
 		setIslandExpanded(false)
 	end)
 	trackConnection(CollapseBtn.MouseEnter:Connect(function()
-		UIHelpers.tween(CollapseBtn, Tweens.QUART_FAST, { BackgroundColor3 = Theme.MaroonDark })
+		UIHelpers.tween(CollapseBtn, Tweens.QUART_FAST, { BackgroundColor3 = Theme.MaroonDark }, "bg")
 	end))
 	trackConnection(CollapseBtn.MouseLeave:Connect(function()
-		UIHelpers.tween(CollapseBtn, Tweens.QUART_FAST, { BackgroundColor3 = Theme.CloseBg })
+		UIHelpers.tween(CollapseBtn, Tweens.QUART_FAST, { BackgroundColor3 = Theme.CloseBg }, "bg")
 	end))
 
-	if workspace.CurrentCamera then
-		trackConnection(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
-			if isIslandExpanded then
-				UIHelpers.tween(Island, Tweens.QUART_OUT, { Size = getExpandedSize() })
-			end
-		end))
-	end
+	UIHelpers.bindCameraViewport(function()
+		UIHelpers.tween(Island, Tweens.QUART_OUT, {
+			Position = UDim2.new(0.5, 0, 0, UIHelpers.getIslandTopOffset()),
+		}, "pos")
+		if isIslandExpanded then
+			syncExpandedIslandSize(false)
+		end
+	end)
 end
 
 buildDynamicIsland()
@@ -2524,8 +3761,14 @@ local function buildGripIcon(parent, layoutOrder)
 end
 
 local function buildFloatingPanel()
-	local FLOAT_WIDTH = 224
-	local FLOAT_HEIGHT = 78
+	local function getFloatingSize()
+		local vp = UIHelpers.getViewportSize()
+		local w = math.clamp(math.round(vp.X * 0.22), 204, 248)
+		local h = math.clamp(math.round(vp.Y * 0.11), 74, 84)
+		return math.min(w, math.max(180, vp.X - 16)), math.min(h, math.max(68, vp.Y - 16))
+	end
+
+	local FLOAT_WIDTH, FLOAT_HEIGHT = getFloatingSize()
 
 	local function clampFloatingOffsets(xOff, yOff)
 		local vp = UIHelpers.getViewportSize()
@@ -2740,34 +3983,19 @@ local function buildFloatingPanel()
 		scheduleAutoSave()
 	end, { dragSlop = 5, blockScroll = false })
 
-	local viewportConn = nil
-	local function bindCameraViewportListener()
-		if viewportConn then
-			viewportConn:Disconnect()
-			viewportConn = nil
+	UIHelpers.bindCameraViewport(function(vp)
+		FLOAT_WIDTH, FLOAT_HEIGHT = getFloatingSize()
+		UIHelpers.tween(FloatingPanel, Tweens.QUART_OUT, { Size = UDim2.fromOffset(FLOAT_WIDTH, FLOAT_HEIGHT) }, "size")
+		if not Config.floatingPos then
+			floatTargetX, floatTargetY = clampFloatingOffsets(
+				math.round((vp.X - FLOAT_WIDTH) * 0.5),
+				math.round(vp.Y - FLOAT_HEIGHT - 18)
+			)
+		else
+			floatTargetX, floatTargetY = clampFloatingOffsets(floatTargetX, floatTargetY)
 		end
-		local cam = workspace.CurrentCamera
-		if not cam then
-			return
-		end
-		viewportConn = trackConnection(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
-			if Runtime.IsDestroyed then
-				return
-			end
-			if not Config.floatingPos then
-				local vp = UIHelpers.getViewportSize()
-				floatTargetX, floatTargetY = clampFloatingOffsets(
-					math.round((vp.X - FLOAT_WIDTH) * 0.5),
-					math.round(vp.Y - FLOAT_HEIGHT - 18)
-				)
-			else
-				floatTargetX, floatTargetY = clampFloatingOffsets(floatTargetX, floatTargetY)
-			end
-			floatNeedsStep = true
-		end))
-	end
-	bindCameraViewportListener()
-	trackConnection(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindCameraViewportListener))
+		floatNeedsStep = true
+	end)
 
 	trackConnection(RunService.RenderStepped:Connect(function(dt)
 		if Runtime.IsDestroyed or not floatNeedsStep or not FloatingPanel.Visible then
@@ -2797,30 +4025,30 @@ local function buildFloatingPanel()
 			FloatingPanel.BackgroundTransparency = 0.55
 			FloatingScale.Scale = 0.92
 			FloatingGlow.Visible = true
-			UIHelpers.tween(FloatingPanel, Tweens.QUINT_FAST, { BackgroundTransparency = 0.14 })
-			UIHelpers.tween(FloatingScale, Tweens.QUINT_OUT, { Scale = 1 })
-			UIHelpers.tween(FloatingStroke, Tweens.QUINT_FAST, { Transparency = 0.12 })
-			UIHelpers.tween(FloatHeader, Tweens.QUINT_FAST, { BackgroundTransparency = 0.25 })
-			UIHelpers.tween(FloatHeaderDivider, Tweens.QUINT_FAST, { BackgroundTransparency = 0.2 })
-			UIHelpers.tween(FloatBrand, Tweens.QUINT_FAST, { TextTransparency = 0 })
-			UIHelpers.tween(StateBadge, Tweens.QUINT_FAST, { BackgroundTransparency = 0 })
-			UIHelpers.tween(StateBadgeStroke, Tweens.QUINT_FAST, { Transparency = 0 })
-			UIHelpers.tween(StateBadgeLabel, Tweens.QUINT_FAST, { TextTransparency = 0 })
-			UIHelpers.tween(FloatMainText, Tweens.QUINT_FAST, { TextTransparency = 0 })
-			UIHelpers.tween(FloatSubText, Tweens.QUINT_FAST, { TextTransparency = 0 })
+			UIHelpers.tween(FloatingPanel, Tweens.QUINT_FAST, { BackgroundTransparency = 0.14 }, "alpha")
+			UIHelpers.tween(FloatingScale, Tweens.QUINT_OUT, { Scale = 1 }, "scale")
+			UIHelpers.tween(FloatingStroke, Tweens.QUINT_FAST, { Transparency = 0.12 }, "stroke")
+			UIHelpers.tween(FloatHeader, Tweens.QUINT_FAST, { BackgroundTransparency = 0.25 }, "alpha")
+			UIHelpers.tween(FloatHeaderDivider, Tweens.QUINT_FAST, { BackgroundTransparency = 0.2 }, "alpha")
+			UIHelpers.tween(FloatBrand, Tweens.QUINT_FAST, { TextTransparency = 0 }, "alpha")
+			UIHelpers.tween(StateBadge, Tweens.QUINT_FAST, { BackgroundTransparency = 0 }, "alpha")
+			UIHelpers.tween(StateBadgeStroke, Tweens.QUINT_FAST, { Transparency = 0 }, "stroke")
+			UIHelpers.tween(StateBadgeLabel, Tweens.QUINT_FAST, { TextTransparency = 0 }, "alpha")
+			UIHelpers.tween(FloatMainText, Tweens.QUINT_FAST, { TextTransparency = 0 }, "alpha")
+			UIHelpers.tween(FloatSubText, Tweens.QUINT_FAST, { TextTransparency = 0 }, "alpha")
 		else
 			FloatingGlow.Visible = false
-			UIHelpers.tween(FloatingPanel, Tweens.QUART_FAST, { BackgroundTransparency = 1 })
-			UIHelpers.tween(FloatingScale, Tweens.QUART_FAST, { Scale = 0.92 })
-			UIHelpers.tween(FloatingStroke, Tweens.QUART_FAST, { Transparency = 1 })
-			UIHelpers.tween(FloatHeader, Tweens.QUART_FAST, { BackgroundTransparency = 1 })
-			UIHelpers.tween(FloatHeaderDivider, Tweens.QUART_FAST, { BackgroundTransparency = 1 })
-			UIHelpers.tween(FloatBrand, Tweens.QUART_FAST, { TextTransparency = 1 })
-			UIHelpers.tween(StateBadge, Tweens.QUART_FAST, { BackgroundTransparency = 1 })
-			UIHelpers.tween(StateBadgeStroke, Tweens.QUART_FAST, { Transparency = 1 })
-			UIHelpers.tween(StateBadgeLabel, Tweens.QUART_FAST, { TextTransparency = 1 })
-			UIHelpers.tween(FloatMainText, Tweens.QUART_FAST, { TextTransparency = 1 })
-			UIHelpers.tween(FloatSubText, Tweens.QUART_FAST, { TextTransparency = 1 })
+			UIHelpers.tween(FloatingPanel, Tweens.QUART_FAST, { BackgroundTransparency = 1 }, "alpha")
+			UIHelpers.tween(FloatingScale, Tweens.QUART_FAST, { Scale = 0.92 }, "scale")
+			UIHelpers.tween(FloatingStroke, Tweens.QUART_FAST, { Transparency = 1 }, "stroke")
+			UIHelpers.tween(FloatHeader, Tweens.QUART_FAST, { BackgroundTransparency = 1 }, "alpha")
+			UIHelpers.tween(FloatHeaderDivider, Tweens.QUART_FAST, { BackgroundTransparency = 1 }, "alpha")
+			UIHelpers.tween(FloatBrand, Tweens.QUART_FAST, { TextTransparency = 1 }, "alpha")
+			UIHelpers.tween(StateBadge, Tweens.QUART_FAST, { BackgroundTransparency = 1 }, "alpha")
+			UIHelpers.tween(StateBadgeStroke, Tweens.QUART_FAST, { Transparency = 1 }, "stroke")
+			UIHelpers.tween(StateBadgeLabel, Tweens.QUART_FAST, { TextTransparency = 1 }, "alpha")
+			UIHelpers.tween(FloatMainText, Tweens.QUART_FAST, { TextTransparency = 1 }, "alpha")
+			UIHelpers.tween(FloatSubText, Tweens.QUART_FAST, { TextTransparency = 1 }, "alpha")
 			task.delay(0.16, function()
 				if not Runtime.IsDestroyed and floatVisGen == myGen and not Config.moveHelperGui then
 					FloatingPanel.Visible = false
@@ -2845,15 +4073,15 @@ local function buildFloatingPanel()
 		FloatSubText.Text = subText
 
 		if accentActive then
-			UIHelpers.tween(StateBadge, Tweens.QUART_OUT, { BackgroundColor3 = Theme.MaroonDark })
-			UIHelpers.tween(StateBadgeStroke, Tweens.QUART_OUT, { Color = Theme.BloodBright })
-			UIHelpers.tween(StateBadgeLabel, Tweens.QUART_OUT, { TextColor3 = Color3.new(1, 1, 1) })
-			UIHelpers.tween(FloatMainText, Tweens.QUART_OUT, { TextColor3 = Theme.TextPrimary })
+			UIHelpers.tween(StateBadge, Tweens.QUART_OUT, { BackgroundColor3 = Theme.MaroonDark }, "bg")
+			UIHelpers.tween(StateBadgeStroke, Tweens.QUART_OUT, { Color = Theme.BloodBright }, "stroke")
+			UIHelpers.tween(StateBadgeLabel, Tweens.QUART_OUT, { TextColor3 = Color3.new(1, 1, 1) }, "col")
+			UIHelpers.tween(FloatMainText, Tweens.QUART_OUT, { TextColor3 = Theme.TextPrimary }, "col")
 		else
-			UIHelpers.tween(StateBadge, Tweens.QUART_OUT, { BackgroundColor3 = Theme.BadgeOffBg })
-			UIHelpers.tween(StateBadgeStroke, Tweens.QUART_OUT, { Color = Theme.BadgeOffBorder })
-			UIHelpers.tween(StateBadgeLabel, Tweens.QUART_OUT, { TextColor3 = Theme.TextMuted })
-			UIHelpers.tween(FloatMainText, Tweens.QUART_OUT, { TextColor3 = Theme.TextMuted })
+			UIHelpers.tween(StateBadge, Tweens.QUART_OUT, { BackgroundColor3 = Theme.BadgeOffBg }, "bg")
+			UIHelpers.tween(StateBadgeStroke, Tweens.QUART_OUT, { Color = Theme.BadgeOffBorder }, "stroke")
+			UIHelpers.tween(StateBadgeLabel, Tweens.QUART_OUT, { TextColor3 = Theme.TextMuted }, "col")
+			UIHelpers.tween(FloatMainText, Tweens.QUART_OUT, { TextColor3 = Theme.TextMuted }, "col")
 		end
 	end
 end
@@ -2861,8 +4089,646 @@ end
 buildFloatingPanel()
 
 --// ============================================================================
---// [5] REWORKED CHESS ENGINE, SYNCHRONIZED CHEVRON ARROW & BOARD BOXES
+--// [5] CHESS ENGINE DISPATCHER, FEN BUILDER, STOCKFISH CLIENT & OVERLAYS
 --// ============================================================================
+
+local function parseAlgCoords(alg)
+	if typeof(alg) ~= "string" or #alg < 2 then
+		return nil, nil
+	end
+	local fileByte = string.byte(alg:lower(), 1)
+	local rankNum = tonumber(alg:sub(2, 2))
+	if not fileByte or not rankNum then
+		return nil, nil
+	end
+	local col = fileByte - 96 -- 'a' -> 1 .. 'h' -> 8
+	local row = 9 - rankNum   -- '8' -> 1 .. '1' -> 8
+	if col < 1 or col > 8 or row < 1 or row > 8 then
+		return nil, nil
+	end
+	return col, row
+end
+
+local function coordsToAlg(col, row)
+	return string.char(96 + col) .. tostring(9 - row)
+end
+
+local function validateFenState(st)
+	if typeof(st) ~= "table" or typeof(st.board) ~= "table" then
+		return false, "Missing board state"
+	end
+	if st.turn ~= "w" and st.turn ~= "b" then
+		return false, "Invalid side to move"
+	end
+	local whiteKings = 0
+	local blackKings = 0
+	for idx = 1, 64 do
+		local p = st.board[idx]
+		if p == "K" then
+			whiteKings += 1
+		elseif p == "k" then
+			blackKings += 1
+		end
+	end
+	if whiteKings ~= 1 or blackKings ~= 1 then
+		return false, "FEN must contain both kings"
+	end
+	return true, nil
+end
+
+local function parseFenState(fenStr)
+	if typeof(fenStr) ~= "string" or fenStr == "" then
+		return nil, "Empty FEN"
+	end
+	local parts = {}
+	for token in fenStr:gmatch("%S+") do
+		table.insert(parts, token)
+	end
+	if #parts < 4 or #parts > 6 then
+		return nil, "FEN must have 4-6 fields"
+	end
+	if parts[2] ~= "w" and parts[2] ~= "b" then
+		return nil, "Invalid turn field"
+	end
+	if parts[3] ~= "-" and not parts[3]:match("^[KQkq]+$") then
+		return nil, "Invalid castling field"
+	end
+	if parts[4] ~= "-" and not parts[4]:match("^[a-h][36]$") then
+		return nil, "Invalid en passant field"
+	end
+	local board = {}
+	local rowIdx = 1
+	local colIdx = 1
+	for i = 1, #parts[1] do
+		local ch = parts[1]:sub(i, i)
+		if ch == "/" then
+			if colIdx ~= 9 or rowIdx >= 8 then
+				return nil, "Invalid rank length"
+			end
+			rowIdx += 1
+			colIdx = 1
+		elseif ch >= "1" and ch <= "8" then
+			colIdx += (tonumber(ch) or 0)
+		elseif ch:match("[pnbrqkPNBRQK]") then
+			if colIdx > 8 then
+				return nil, "Rank overflow"
+			end
+			board[(rowIdx - 1) * 8 + colIdx] = ch
+			colIdx += 1
+		else
+			return nil, "Invalid piece char"
+		end
+	end
+	if rowIdx ~= 8 or colIdx ~= 9 then
+		return nil, "Incomplete board ranks"
+	end
+	local halfmove = math.max(0, math.floor(tonumber(parts[5]) or 0))
+	local fullmove = math.max(1, math.floor(tonumber(parts[6]) or 1))
+	local state = {
+		board = board,
+		turn = parts[2],
+		castling = parts[3],
+		ep = parts[4],
+		halfmove = halfmove,
+		fullmove = fullmove,
+	}
+	local valid, validErr = validateFenState(state)
+	if not valid then
+		return nil, validErr
+	end
+	return state, nil
+end
+
+local function validateFenString(fenStr)
+	local state, errReason = parseFenState(fenStr)
+	return state ~= nil, errReason
+end
+
+local function serializeFenState(st)
+	local rows = {}
+	for r = 1, 8 do
+		local emptyCount = 0
+		local rowChars = {}
+		for c = 1, 8 do
+			local p = st.board[(r - 1) * 8 + c]
+			if p then
+				if emptyCount > 0 then
+					table.insert(rowChars, tostring(emptyCount))
+					emptyCount = 0
+				end
+				table.insert(rowChars, p)
+			else
+				emptyCount += 1
+			end
+		end
+		if emptyCount > 0 then
+			table.insert(rowChars, tostring(emptyCount))
+		end
+		rows[r] = table.concat(rowChars)
+	end
+	local castling = (st.castling ~= "" and st.castling) or "-"
+	return table.concat({
+		table.concat(rows, "/"),
+		st.turn,
+		castling,
+		st.ep,
+		tostring(st.halfmove),
+		tostring(st.fullmove),
+	}, " ")
+end
+
+local function stripCastlingRight(castlingStr, charToRemove)
+	if castlingStr == "-" or castlingStr == "" then
+		return "-"
+	end
+	local out = castlingStr:gsub(charToRemove, "")
+	return (out == "" and "-") or out
+end
+
+local function applyUciToFenState(st, uci)
+	if typeof(uci) ~= "string" or #uci < 4 then
+		return false
+	end
+	local fCol, fRow = parseAlgCoords(uci:sub(1, 2))
+	local tCol, tRow = parseAlgCoords(uci:sub(3, 4))
+	if not fCol or not tCol then
+		return false
+	end
+	local fromIdx = (fRow - 1) * 8 + fCol
+	local toIdx = (tRow - 1) * 8 + tCol
+	local piece = st.board[fromIdx]
+	if not piece then
+		return false
+	end
+
+	local target = st.board[toIdx]
+	local isPawn = (piece == "P" or piece == "p")
+	local isKing = (piece == "K" or piece == "k")
+	local isCapture = (target ~= nil)
+
+	-- En passant capture
+	if isPawn and fCol ~= tCol and not target then
+		local epTarget = coordsToAlg(tCol, tRow)
+		if st.ep == epTarget then
+			st.board[(fRow - 1) * 8 + tCol] = nil
+			isCapture = true
+		end
+	end
+
+	-- Castling rook move
+	if isKing and math.abs(tCol - fCol) == 2 then
+		if tCol == 7 then
+			local rFrom = (fRow - 1) * 8 + 8
+			local rTo = (fRow - 1) * 8 + 6
+			st.board[rTo] = st.board[rFrom]
+			st.board[rFrom] = nil
+		elseif tCol == 3 then
+			local rFrom = (fRow - 1) * 8 + 1
+			local rTo = (fRow - 1) * 8 + 4
+			st.board[rTo] = st.board[rFrom]
+			st.board[rFrom] = nil
+		end
+	end
+
+	-- Update castling rights for king/rook move or rook capture
+	if piece == "K" then
+		st.castling = stripCastlingRight(stripCastlingRight(st.castling, "K"), "Q")
+	elseif piece == "k" then
+		st.castling = stripCastlingRight(stripCastlingRight(st.castling, "k"), "q")
+	end
+	if fromIdx == 64 or toIdx == 64 then
+		st.castling = stripCastlingRight(st.castling, "K")
+	end
+	if fromIdx == 57 or toIdx == 57 then
+		st.castling = stripCastlingRight(st.castling, "Q")
+	end
+	if fromIdx == 8 or toIdx == 8 then
+		st.castling = stripCastlingRight(st.castling, "k")
+	end
+	if fromIdx == 1 or toIdx == 1 then
+		st.castling = stripCastlingRight(st.castling, "q")
+	end
+
+	-- Move piece & handle promotion
+	local placed = piece
+	if isPawn and #uci >= 5 then
+		local pChar = uci:sub(5, 5):lower()
+		if pChar == "q" or pChar == "r" or pChar == "b" or pChar == "n" then
+			placed = (st.turn == "w") and pChar:upper() or pChar
+		end
+	end
+	st.board[toIdx] = placed
+	st.board[fromIdx] = nil
+
+	-- Update en passant square
+	if isPawn and math.abs(tRow - fRow) == 2 then
+		st.ep = coordsToAlg(fCol, (fRow + tRow) * 0.5)
+	else
+		st.ep = "-"
+	end
+
+	if isPawn or isCapture then
+		st.halfmove = 0
+	else
+		st.halfmove += 1
+	end
+	if st.turn == "b" then
+		st.fullmove += 1
+		st.turn = "w"
+	else
+		st.turn = "b"
+	end
+	return true
+end
+
+local function buildFenFromSession(startFen, ucis)
+	local state = parseFenState(startFen)
+	if not state then
+		state = parseFenState(STOCKFISH_DEFAULT_START_FEN)
+	end
+	if not state then
+		return STOCKFISH_DEFAULT_START_FEN, true, nil
+	end
+	if typeof(ucis) == "table" then
+		for i = 1, #ucis do
+			if not applyUciToFenState(state, ucis[i]) then
+				break
+			end
+		end
+	end
+	local outFen = serializeFenState(state)
+	local valid, reason = validateFenString(outFen)
+	if not valid then
+		return outFen, false, reason
+	end
+	return outFen, true, nil
+end
+
+-- Chess helpers used to check what the API sends back ---------------------------
+local function isUciMove(value)
+	return typeof(value) == "string" and value:match("^[a-h][1-8][a-h][1-8][qrbn]?$") ~= nil
+end
+
+-- First four FEN fields (placement, side, castling, en passant). The clocks may differ.
+local function fenPositionKey(fen)
+	local parts = {}
+	for token in tostring(fen):gmatch("%S+") do
+		table.insert(parts, token)
+		if #parts == 4 then
+			break
+		end
+	end
+	return table.concat(parts, " ")
+end
+
+-- The move must start on a piece that belongs to the side to move in the position we sent.
+local function moveStartsFromSideToMove(fen, uci)
+	local state = parseFenState(fen)
+	if not state or not isUciMove(uci) then
+		return false
+	end
+	local col, row = parseAlgCoords(uci:sub(1, 2))
+	if not col then
+		return false
+	end
+	local piece = state.board[(row - 1) * 8 + col]
+	if not piece then
+		return false
+	end
+	return (piece:match("%u") ~= nil) == (state.turn == "w")
+end
+
+-- HTTP transport -------------------------------------------------------------------
+local NO_HTTP_FN_MESSAGE = "This executor has no HTTP request function"
+
+local function resolveHttpRequestFn()
+	if typeof(request) == "function" then
+		return request
+	end
+	if typeof(syn) == "table" and typeof(syn.request) == "function" then
+		return syn.request
+	end
+	if typeof(http) == "table" and typeof(http.request) == "function" then
+		return http.request
+	end
+	if typeof(http_request) == "function" then
+		return http_request
+	end
+	return nil
+end
+
+local function performSingleHttpRequest(url, method, headers, bodyStr, timeoutSec)
+	local execFn = resolveHttpRequestFn()
+	if not execFn then
+		return false, 0, nil, NO_HTTP_FN_MESSAGE, nil
+	end
+	local reqArgs = {
+		Url = url,
+		Method = method,
+		Headers = headers,
+		Timeout = timeoutSec,
+	}
+	if bodyStr ~= nil then
+		reqArgs.Body = bodyStr
+	end
+	local okCall, res = pcall(execFn, reqArgs)
+	if not okCall then
+		return false, 0, nil, tostring(res), nil
+	end
+	if typeof(res) ~= "table" then
+		return false, 0, nil, "Invalid HTTP response", nil
+	end
+	local code = tonumber(res.StatusCode or res.Status) or 0
+	local rawBody = typeof(res.Body) == "string" and res.Body or ""
+	if code == 0 then
+		return false, 0, rawBody, "Connection failed", nil
+	end
+	return true, code, rawBody, nil, res.Headers
+end
+
+local function isTimeoutMessage(message)
+	local low = tostring(message or ""):lower()
+	return low:find("timeout", 1, true) ~= nil or low:find("timed out", 1, true) ~= nil
+end
+
+-- HTTPS first. Plain HTTP is only tried when HTTPS fails at the transport layer
+-- (never after a timeout, which would double the wait on long analyses).
+local function performHttpRequest(method, path, headers, bodyStr, timeoutSec)
+	if not resolveHttpRequestFn() then
+		return false, 0, nil, NO_HTTP_FN_MESSAGE, "NONE", nil
+	end
+	local okHttps, codeHttps, bodyHttps, errHttps, hdrHttps =
+		performSingleHttpRequest(STOCKFISH_HTTPS_BASE .. path, method, headers, bodyStr, timeoutSec)
+	if okHttps and codeHttps > 0 then
+		return true, codeHttps, bodyHttps, nil, "HTTPS", hdrHttps
+	end
+	if isTimeoutMessage(errHttps) then
+		return false, 0, nil, errHttps, "NONE", nil
+	end
+	local okHttp, codeHttp, bodyHttp, errHttp, hdrHttp =
+		performSingleHttpRequest(STOCKFISH_HTTP_BASE .. path, method, headers, bodyStr, timeoutSec)
+	if okHttp and codeHttp > 0 then
+		return true, codeHttp, bodyHttp, nil, "HTTP", hdrHttp
+	end
+	return false, 0, nil, errHttp or errHttps or "Network request failed", "NONE", nil
+end
+
+local function readHeader(headers, name)
+	if typeof(headers) ~= "table" then
+		return nil
+	end
+	local wanted = name:lower()
+	for key, value in pairs(headers) do
+		if typeof(key) == "string" and key:lower() == wanted then
+			return value
+		end
+	end
+	return nil
+end
+
+Runtime.checkStockfishHealth = function(callback)
+	task.spawn(function()
+		local okNet, code, rawBody, netErr, proto = performHttpRequest("GET", "/health", {
+			["Accept"] = "application/json",
+		}, nil, 8)
+		if not okNet then
+			if callback then
+				callback(false, netErr or "Health check failed")
+			end
+			return
+		end
+		if code ~= 200 then
+			if callback then
+				callback(false, "Health HTTP " .. tostring(code))
+			end
+			return
+		end
+		local okDec, data = pcall(function()
+			return HttpService:JSONDecode(rawBody)
+		end)
+		if okDec and typeof(data) == "table" and data.status == "ok" then
+			local engName = typeof(data.engine) == "string" and data.engine or "Stockfish"
+			if callback then
+				callback(true, engName .. " · " .. tostring(proto))
+			end
+		else
+			if callback then
+				callback(false, "Invalid /health payload")
+			end
+		end
+	end)
+end
+
+local function formatStockfishHttpError(code, data, netErr)
+	if netErr and netErr ~= "" then
+		if netErr == NO_HTTP_FN_MESSAGE then
+			return netErr, "NO_HTTP"
+		end
+		if isTimeoutMessage(netErr) then
+			return "Request timed out", "TIMEOUT"
+		end
+		return "Network error", "NETWORK"
+	end
+	local serverMsg = (typeof(data) == "table" and typeof(data.error) == "string" and data.error) or nil
+	if code == 400 then
+		return serverMsg or "Invalid FEN or parameter (400)", "HTTP_400"
+	elseif code == 401 or code == 403 then
+		return "Access denied by the Stockfish server (" .. tostring(code) .. ")", "HTTP_" .. tostring(code)
+	elseif code == 413 then
+		return "Request too large (413)", "HTTP_413"
+	elseif code == 429 then
+		return "Too many requests, slow down (429)", "HTTP_429"
+	elseif code == 500 then
+		return serverMsg or "Stockfish engine error (500)", "HTTP_500"
+	elseif code == 502 or code == 503 or code == 504 then
+		return "Stockfish server busy (" .. tostring(code) .. ")", "HTTP_" .. tostring(code)
+	elseif code == 0 then
+		return "Connection failed", "HTTP_0"
+	end
+	return serverMsg or ("Server error (" .. tostring(code) .. ")"), "HTTP_" .. tostring(code)
+end
+
+local function waitWhileTicketActive(seconds, isTicketActive)
+	local deadline = os.clock() + seconds
+	while os.clock() < deadline do
+		if Runtime.IsDestroyed or (isTicketActive and not isTicketActive()) then
+			return false
+		end
+		task.wait(math.min(0.1, math.max(0.02, deadline - os.clock())))
+	end
+	return not Runtime.IsDestroyed and (not isTicketActive or isTicketActive())
+end
+
+-- /analyze response ------------------------------------------------------------------
+-- evaluation is reported by the API from White's point of view: positive = White is better.
+local function parseEvaluation(raw)
+	if typeof(raw) ~= "table" then
+		return nil
+	end
+	if (raw.type == "cp" or raw.type == "mate") and typeof(raw.value) == "number" then
+		return { type = raw.type, value = raw.value }
+	end
+	return nil
+end
+
+local function parseStockfishResponse(decoded, requestedFen)
+	-- A real answer always carries the position it analysed; an error body or an
+	-- unrelated JSON document must never be mistaken for "game over".
+	if typeof(decoded.fen) ~= "string" then
+		return { ok = false, errCode = "BAD_RESPONSE", errMsg = "Unexpected reply from Stockfish server" }
+	end
+	if fenPositionKey(decoded.fen) ~= fenPositionKey(requestedFen) then
+		return { ok = false, errCode = "FEN_MISMATCH", errMsg = "Server analysed a different position" }
+	end
+	local bestmove = nil
+	if decoded.bestmove ~= nil then
+		if not isUciMove(decoded.bestmove) then
+			return { ok = false, errCode = "BAD_MOVE", errMsg = "Server returned an invalid move" }
+		end
+		bestmove = decoded.bestmove
+	end
+	local pv = nil
+	local lines = decoded.lines
+	if typeof(lines) == "table" and typeof(lines[1]) == "table" and typeof(lines[1].pv) == "table" then
+		pv = {}
+		for _, mv in ipairs(lines[1].pv) do
+			if not isUciMove(mv) then
+				break
+			end
+			table.insert(pv, mv)
+		end
+	end
+	return {
+		ok = true,
+		gameOver = (bestmove == nil),
+		bestmove = bestmove,
+		ponder = isUciMove(decoded.ponder) and decoded.ponder or nil,
+		depth = (typeof(decoded.depth) == "number") and decoded.depth or nil,
+		evaluation = parseEvaluation(decoded.evaluation),
+		pv = pv,
+		engine = (typeof(decoded.engine) == "string") and decoded.engine or "Stockfish",
+		timeMs = (typeof(decoded.timeMs) == "number") and decoded.timeMs or nil,
+	}
+end
+
+local function analyzeWithStockfish(fen, depthVal, movetimeVal, isTicketActive)
+	local fenValid, fenErr = validateFenString(fen)
+	if not fenValid then
+		return { ok = false, noRetry = true, errCode = "BAD_FEN", errMsg = fenErr or "Invalid FEN" }
+	end
+
+	local depth = normalizeStockfishDepth(depthVal)
+	local movetime = normalizeStockfishMovetime(movetimeVal)
+	local okEncode, bodyStr = pcall(function()
+		return HttpService:JSONEncode({ fen = fen, depth = depth, movetime = movetime })
+	end)
+	if not okEncode or typeof(bodyStr) ~= "string" then
+		return { ok = false, noRetry = true, errCode = "ENCODE", errMsg = "Failed to encode JSON payload" }
+	end
+
+	local headers = {
+		["Content-Type"] = "application/json",
+		["Accept"] = "application/json",
+	}
+	-- The server may queue the request and then searches for up to `movetime`.
+	local timeoutSec = math.clamp(movetime / 1000 + 25, 25, 90)
+	local cancelled = { ok = false, cancelled = true, errCode = "CANCELLED", errMsg = "Request cancelled" }
+
+	local netRetries, rateRetries, gatewayRetries, serverRetries = 0, 0, 0, 0
+	while true do
+		if Runtime.IsDestroyed or (isTicketActive and not isTicketActive()) then
+			return cancelled
+		end
+
+		local okNet, statusCode, rawBody, netErr, _, respHeaders =
+			performHttpRequest("POST", "/analyze", headers, bodyStr, timeoutSec)
+		if Runtime.IsDestroyed or (isTicketActive and not isTicketActive()) then
+			return cancelled
+		end
+
+		local retryWait = nil
+		if not okNet then
+			local msg, codeKey = formatStockfishHttpError(statusCode, nil, netErr)
+			if codeKey == "NETWORK" and netRetries < 1 then
+				netRetries += 1
+				retryWait = 0.45
+			else
+				return { ok = false, errCode = codeKey, errMsg = msg }
+			end
+		else
+			local decoded = nil
+			if typeof(rawBody) == "string" and rawBody ~= "" then
+				local okDec, resObj = pcall(function()
+					return HttpService:JSONDecode(rawBody)
+				end)
+				if okDec and typeof(resObj) == "table" then
+					decoded = resObj
+				end
+			end
+
+			if statusCode == 200 then
+				if not decoded then
+					return { ok = false, errCode = "BAD_JSON", errMsg = "Malformed JSON from Stockfish" }
+				end
+				return parseStockfishResponse(decoded, fen)
+			elseif statusCode == 429 then
+				if rateRetries < 2 then
+					rateRetries += 1
+					retryWait = math.clamp(tonumber(readHeader(respHeaders, "Retry-After")) or 2, 1, 10)
+				end
+			elseif statusCode == 502 or statusCode == 503 or statusCode == 504 then
+				if gatewayRetries < 2 then
+					gatewayRetries += 1
+					retryWait = gatewayRetries == 1 and 1.0 or 2.0
+				end
+			elseif statusCode == 500 or statusCode == 408 then
+				if serverRetries < 1 then
+					serverRetries += 1
+					retryWait = 0.35
+				end
+			end
+
+			if not retryWait then
+				local msg, codeKey = formatStockfishHttpError(statusCode, decoded, nil)
+				return { ok = false, noRetry = (statusCode == 400 or statusCode == 413), errCode = codeKey, errMsg = msg }
+			end
+		end
+
+		if not waitWhileTicketActive(retryWait, isTicketActive) then
+			return cancelled
+		end
+	end
+end
+
+local function mapUciToInstruction(uciStr, meta)
+	if typeof(uciStr) ~= "string" or #uciStr < 4 then
+		return nil
+	end
+	local fromAlg = uciStr:sub(1, 2):lower()
+	local toAlg = uciStr:sub(3, 4):lower()
+	local promo = (#uciStr >= 5) and uciStr:sub(5, 5):lower() or nil
+	if not BoardHelper or typeof(BoardHelper.algToIndex64) ~= "function" then
+		return nil
+	end
+	local ok1, fromIdx = pcall(BoardHelper.algToIndex64, fromAlg)
+	local ok2, toIdx = pcall(BoardHelper.algToIndex64, toAlg)
+	if not ok1 or not ok2 or not fromIdx or not toIdx then
+		return nil
+	end
+	return {
+		fromAlg = fromAlg,
+		toAlg = toAlg,
+		fromIdx = fromIdx,
+		toIdx = toIdx,
+		promo = promo,
+		ponder = meta and meta.ponder or nil,
+		depth = meta and meta.depth or nil,
+		evaluation = meta and meta.evaluation or nil, -- White's point of view (cp or mate)
+		pv = meta and meta.pv or nil,
+		engine = meta and meta.engine or nil,
+		timeMs = meta and meta.timeMs or nil,
+	}
+end
 
 local function initChessEngine()
 	local Vis = {
@@ -2878,6 +4744,7 @@ local function initChessEngine()
 		cachedBoardContainer = nil,
 		cachedGridBoard = nil,
 		cachedGridSize = nil,
+		cachedGridRotation = nil,
 		cachedGridMatrix = nil,
 		cachedA1Idx = nil,
 		cachedH8Idx = nil,
@@ -2885,6 +4752,19 @@ local function initChessEngine()
 		lastFlipCheckAt = 0,
 		cachedGuiInset = nil,
 		lastGeomSig = "",
+		-- Exact rectangle snapshots supplied to the arrow and box renderers.
+		renderedFromPos = nil,
+		renderedFromSize = nil,
+		renderedToPos = nil,
+		renderedToSize = nil,
+		-- Exact overlay-local coordinates of the rendered arrow's origin dot and
+		-- arrowhead tip. Auto Move clicks these points, not a separately inferred
+		-- square center, so the taps follow the visible arrow pixel-for-pixel.
+		renderedArrowStartPos = nil,
+		renderedArrowEndPos = nil,
+		renderedArrowFromAlg = nil,
+		renderedArrowToAlg = nil,
+		renderedArrowFlipped = nil,
 		boxGradAngle = 35,
 		squareLookupCache = {},
 		FromBox3D = nil,
@@ -3021,20 +4901,32 @@ local function initChessEngine()
 		return Vector2.new(0, 0)
 	end
 
+	local SCREEN_INSETS_SUPPORTED = pcall(function()
+		local probe = Instance.new("ScreenGui")
+		local _ = probe.ScreenInsets
+		probe:Destroy()
+	end)
+
 	local function getGuiScreenPos(obj)
 		local pos = obj.AbsolutePosition
 		local ownerGui = obj:FindFirstAncestorWhichIsA("ScreenGui")
-		if ownerGui and not ownerGui.IgnoreGuiInset then
-			local guiAbs = ownerGui.AbsolutePosition
-			if guiAbs.X == 0 and guiAbs.Y == 0 then
-				if not Vis.cachedGuiInset then
-					local okInset, tl = pcall(function()
-						return GuiService:GetGuiInset()
-					end)
-					Vis.cachedGuiInset = (okInset and typeof(tl) == "Vector2") and tl or Vector2.new(0, 0)
-				end
-				return pos + Vis.cachedGuiInset
+		-- GUIs that ignore the top-bar inset (or use ScreenInsets.None) already
+		-- report full-screen coordinates.
+		if not ownerGui or ownerGui.IgnoreGuiInset then
+			return pos
+		end
+		if SCREEN_INSETS_SUPPORTED and ownerGui.ScreenInsets == Enum.ScreenInsets.None then
+			return pos
+		end
+		local guiAbs = ownerGui.AbsolutePosition
+		if guiAbs.X == 0 and guiAbs.Y == 0 then
+			if not Vis.cachedGuiInset then
+				local okInset, topLeftInset = pcall(function()
+					return GuiService:GetGuiInset()
+				end)
+				Vis.cachedGuiInset = (okInset and typeof(topLeftInset) == "Vector2") and topLeftInset or Vector2.new(0, 0)
 			end
+			return pos + Vis.cachedGuiInset
 		end
 		return pos
 	end
@@ -3509,7 +5401,8 @@ local function initChessEngine()
 		local bPos, bSize = getPaddedBoardRect(boardFrame)
 
 		local chosen = nil
-		if Vis.cachedGridBoard == boardFrame and Vis.cachedGridSize == boardFrame.AbsoluteSize and Vis.cachedGridMatrix then
+		if Vis.cachedGridBoard == boardFrame and Vis.cachedGridSize == boardFrame.AbsoluteSize
+			and Vis.cachedGridRotation == boardFrame.AbsoluteRotation and Vis.cachedGridMatrix then
 			chosen = Vis.cachedGridMatrix[row * 8 + col + 1]
 		else
 			local tiles = getGridSquareChildren(boardFrame)
@@ -3525,6 +5418,7 @@ local function initChessEngine()
 				end)
 				Vis.cachedGridBoard = boardFrame
 				Vis.cachedGridSize = boardFrame.AbsoluteSize
+				Vis.cachedGridRotation = boardFrame.AbsoluteRotation
 				Vis.cachedGridMatrix = tiles
 				chosen = tiles[row * 8 + col + 1]
 			end
@@ -3666,6 +5560,14 @@ local function initChessEngine()
 	end
 
 	local function updateSleekArrowGeometry(fromPos, fromSize, toPos, toSize, withBoxes)
+		-- Clear first so an invalid/hidden arrow can never leave an old click point
+		-- that Auto Move might accidentally reuse for a newer engine suggestion.
+		Vis.renderedArrowStartPos = nil
+		Vis.renderedArrowEndPos = nil
+		Vis.renderedArrowFromAlg = nil
+		Vis.renderedArrowToAlg = nil
+		Vis.renderedArrowFlipped = nil
+
 		local p1 = fromPos + fromSize * 0.5
 		local p2 = toPos + toSize * 0.5
 		local delta = p2 - p1
@@ -3697,6 +5599,16 @@ local function initChessEngine()
 		local spanDist = math.max(4, (tipPt - startPt).Magnitude)
 		local midPt = (startPt + tipPt) * 0.5
 		local baseDeg = math.deg(math.atan2(delta.Y, delta.X))
+
+		-- These are the exact two endpoints used to lay out the visible arrow:
+		-- startPt is the center of OriginDot; tipPt is the outer point of the
+		-- chevron head. Keep them in BoardOverlayGui-local pixels. They are later
+		-- translated to screen space exactly once using CalibrationOrigin.
+		Vis.renderedArrowStartPos = startPt
+		Vis.renderedArrowEndPos = tipPt
+		Vis.renderedArrowFromAlg = Vis.activeFromAlg
+		Vis.renderedArrowToAlg = Vis.activeToAlg
+		Vis.renderedArrowFlipped = Vis.activeBoardFlipped
 
 		local pad = wingLength + haloPad + 14
 		local boxW = math.max(24, math.ceil(spanDist + pad * 2))
@@ -3768,12 +5680,28 @@ local function initChessEngine()
 	end
 
 	local function clearAllIndicators()
+		-- Called every poll tick while waiting; skip all work when nothing is shown.
+		if not (Vis.activeFromAlg or Vis.activeToAlg or Vis.nativeArrowActive or Vis.boxIndicatorActive
+			or Vis.customArrowActive or FromBox2D.frame.Visible or ToBox2D.frame.Visible
+			or CustomArrowRoot.Visible or (Vis.FromBox3D and Vis.FromBox3D.Visible)
+			or (Vis.ToBox3D and Vis.ToBox3D.Visible)) then
+			return
+		end
 		clearNativeArrow()
 		clearCustomVisuals()
 		Vis.activeFromAlg = nil
 		Vis.activeToAlg = nil
 		Vis.activeFromIdx = nil
 		Vis.activeToIdx = nil
+		Vis.renderedFromPos = nil
+		Vis.renderedFromSize = nil
+		Vis.renderedToPos = nil
+		Vis.renderedToSize = nil
+		Vis.renderedArrowStartPos = nil
+		Vis.renderedArrowEndPos = nil
+		Vis.renderedArrowFromAlg = nil
+		Vis.renderedArrowToAlg = nil
+		Vis.renderedArrowFlipped = nil
 	end
 
 	local function ensure3DBox(existing, name, thickness)
@@ -3868,6 +5796,13 @@ local function initChessEngine()
 		local fromPos, fromSize = getSquareScreenRect(fromAlg, flipped)
 		local toPos, toSize = getSquareScreenRect(toAlg, flipped)
 		local has2DRects = (fromPos ~= nil and fromSize ~= nil and toPos ~= nil and toSize ~= nil)
+		if has2DRects then
+			Vis.renderedFromPos, Vis.renderedFromSize = fromPos, fromSize
+			Vis.renderedToPos, Vis.renderedToSize = toPos, toSize
+		else
+			Vis.renderedFromPos, Vis.renderedFromSize = nil, nil
+			Vis.renderedToPos, Vis.renderedToSize = nil, nil
+		end
 
 		Vis.visualFadeToken += 1
 
@@ -3976,6 +5911,8 @@ local function initChessEngine()
 			return
 		end
 		Vis.lastGeomSig = sig
+		Vis.renderedFromPos, Vis.renderedFromSize = fromPos, fromSize
+		Vis.renderedToPos, Vis.renderedToSize = toPos, toSize
 		if Vis.boxIndicatorActive then
 			applyRectToBox(FromBox2D, fromPos, fromSize)
 			applyRectToBox(ToBox2D, toPos, toSize)
@@ -3985,20 +5922,32 @@ local function initChessEngine()
 		end
 	end
 
+	-- Overlay follow loop. Gradient spin runs at ~30 Hz and board geometry is
+	-- re-read at ~20 Hz instead of every frame, which keeps the game smooth.
+	local gradAccum, geomAccum = 0, 0
 	trackConnection(RunService.RenderStepped:Connect(function(dt)
 		if Runtime.IsDestroyed or (not Vis.boxIndicatorActive and not Vis.customArrowActive) then
 			return
 		end
 		if Vis.boxIndicatorActive and Config.boxRotateGradient and (FromBox2D.frame.Visible or ToBox2D.frame.Visible) then
-			Vis.boxGradAngle = (Vis.boxGradAngle + math.clamp(dt, 0, 0.05) * 95) % 360
-			FromBox2D.fillGrad.Rotation = Vis.boxGradAngle
-			FromBox2D.strokeGrad.Rotation = Vis.boxGradAngle
-			ToBox2D.fillGrad.Rotation = Vis.boxGradAngle
-			ToBox2D.strokeGrad.Rotation = Vis.boxGradAngle
+			gradAccum += dt
+			if gradAccum >= 1 / 30 then
+				Vis.boxGradAngle = (Vis.boxGradAngle + math.min(gradAccum, 0.1) * 95) % 360
+				gradAccum = 0
+				FromBox2D.fillGrad.Rotation = Vis.boxGradAngle
+				FromBox2D.strokeGrad.Rotation = Vis.boxGradAngle
+				ToBox2D.fillGrad.Rotation = Vis.boxGradAngle
+				ToBox2D.strokeGrad.Rotation = Vis.boxGradAngle
+			end
 		end
 		if not Vis.activeFromAlg or not Vis.activeToAlg then
 			return
 		end
+		geomAccum += dt
+		if geomAccum < 0.05 then
+			return
+		end
+		geomAccum = 0
 		local fromPos, fromSize = getSquareScreenRect(Vis.activeFromAlg, Vis.activeBoardFlipped)
 		local toPos, toSize = getSquareScreenRect(Vis.activeToAlg, Vis.activeBoardFlipped)
 		if fromPos and fromSize and toPos and toSize then
@@ -4015,10 +5964,26 @@ local function initChessEngine()
 		activeThinkTicket = 0,
 		engineBusy = false,
 		thinkStartedAt = 0,
+		pendingPosKey = nil,
+		pendingChangedAt = 0,
 		failedKeyRetries = {},
 	}
 
+	local AutoMoveState = {
+		generation = 0,
+		pendingPosKey = nil,
+		observedPosKey = nil,
+		lastAttemptedBoardKey = nil,
+		executing = false,
+		turnStartedAt = nil,
+		touchSeq = 9000,
+	}
+	local invalidateAutoMove
+
 	local function formatMoveDisplay(sol)
+		if sol.gameOver then
+			return "GAME OVER"
+		end
 		local base = sol.fromAlg:upper() .. " → " .. sol.toAlg:upper()
 		if sol.promo then
 			return base .. " (=" .. sol.promo:upper() .. ")"
@@ -4027,7 +5992,7 @@ local function initChessEngine()
 	end
 
 	local function applyCurrentSolutionVisuals(instant)
-		if not Config.moveHelper then
+		if not Config.moveHelper or (Worker.cachedSolution and Worker.cachedSolution.gameOver) then
 			clearAllIndicators()
 			return
 		end
@@ -4050,10 +6015,24 @@ local function initChessEngine()
 	end
 
 	Runtime.onEngineRatingChanged = function()
+		if invalidateAutoMove then invalidateAutoMove() end
 		Worker.activeThinkTicket += 1
 		Worker.engineBusy = false
 		Worker.lastSolvedPosKey = nil
 		Worker.cachedSolution = nil
+		Worker.pendingPosKey = nil
+		table.clear(Worker.failedKeyRetries)
+	end
+
+	Runtime.onEngineConfigChanged = function()
+		if invalidateAutoMove then invalidateAutoMove() end
+		Worker.activeThinkTicket += 1
+		Worker.engineBusy = false
+		Worker.lastSolvedPosKey = nil
+		Worker.cachedSolution = nil
+		Worker.pendingPosKey = nil
+		table.clear(Worker.failedKeyRetries)
+		clearAllIndicators()
 	end
 
 	Runtime.onMoveHelperToggled = function(enabled)
@@ -4070,15 +6049,22 @@ local function initChessEngine()
 		Vis.cachedBoardContainer = nil
 		Vis.cachedGridBoard = nil
 		Vis.cachedGridSize = nil
+		Vis.cachedGridRotation = nil
 		Vis.cachedGridMatrix = nil
 		Vis.cachedGuiInset = nil
 		Vis.lastFlipCheckAt = 0
 		Vis.lastGeomSig = ""
+		Vis.renderedFromPos = nil
+		Vis.renderedFromSize = nil
+		Vis.renderedToPos = nil
+		Vis.renderedToSize = nil
 	end
 
 	Runtime.cleanupVisuals = function()
+		if invalidateAutoMove then invalidateAutoMove() end
 		Worker.activeThinkTicket += 1
 		Worker.engineBusy = false
+		Worker.pendingPosKey = nil
 		clearAllIndicators()
 		resetBoardLookupCaches()
 		table.clear(Worker.solutionCache)
@@ -4104,7 +6090,11 @@ local function initChessEngine()
 		local lastUci = (count > 0 and tostring(ucis[count])) or "-"
 		local prevUci = (count > 1 and tostring(ucis[count - 1])) or "-"
 		local startFen = tostring(session.startFen or "")
-		return tostring(session) .. "|" .. startFen .. "|" .. tostring(count) .. "|" .. prevUci .. "|" .. lastUci .. "|" .. tostring(Config.botRating)
+		local sf = sfSettings()
+		local engineKey = (Config.engineMode == "Stockfish")
+			and string.format("SF:%d:%d", sf.depth, sf.movetime)
+			or ("VX:" .. tostring(Config.botRating))
+		return tostring(session) .. "|" .. startFen .. "|" .. tostring(count) .. "|" .. prevUci .. "|" .. lastUci .. "|" .. engineKey
 	end
 
 	local function extractMoveString(result)
@@ -4122,6 +6112,62 @@ local function initChessEngine()
 		return nil
 	end
 
+	local function requestMove(snap, myTicket, onDone)
+		task.spawn(function()
+			local function isTicketActive()
+				return not Runtime.IsDestroyed and myTicket == Worker.activeThinkTicket
+			end
+			if snap.engineMode == "Stockfish" then
+				local fen, fenOk, fenErr = buildFenFromSession(snap.startFen, snap.ucis)
+				if not fenOk then
+					onDone(nil, "BAD_FEN", fenErr or "Invalid position FEN", true)
+					return
+				end
+				local sfRes = analyzeWithStockfish(fen, snap.stockfishDepth, snap.stockfishMovetime, isTicketActive)
+				if sfRes.cancelled or not isTicketActive() then
+					return
+				end
+				if not sfRes.ok then
+					onDone(nil, sfRes.errCode, sfRes.errMsg, sfRes.noRetry == true)
+					return
+				end
+				if sfRes.gameOver then
+					onDone({
+						gameOver = true,
+						engine = sfRes.engine or "Stockfish",
+						evaluation = sfRes.evaluation,
+					}, nil, nil, false)
+					return
+				end
+				if not moveStartsFromSideToMove(fen, sfRes.bestmove) then
+					onDone(nil, "BAD_MOVE", "Server move does not fit the position", false)
+					return
+				end
+				local sol = mapUciToInstruction(sfRes.bestmove, sfRes)
+				if not sol then
+					onDone(nil, "MAP_ERR", "Invalid bestmove coordinates", false)
+					return
+				end
+				onDone(sol, nil, nil, false)
+			else
+				local ratingToUse = snap.botRating
+				local okThink, rawMove = pcall(function()
+					return VortexBot.think(snap.startFen, snap.ucis, { rating = ratingToUse }, {})
+				end)
+				if not isTicketActive() then
+					return
+				end
+				local bestMove = okThink and extractMoveString(rawMove) or nil
+				local sol = mapUciToInstruction(bestMove, { engine = "vortex" })
+				if not sol then
+					onDone(nil, "VORTEX_ERR", "Vortex failed to find a move", false)
+					return
+				end
+				onDone(sol, nil, nil, false)
+			end
+		end)
+	end
+
 	local function isActiveMatchSession(session)
 		if typeof(session) ~= "table" then
 			return false
@@ -4134,6 +6180,963 @@ local function initChessEngine()
 		end
 		local k = session.kind
 		return (k == "online" or k == "ranked" or k == "casual" or k == "friend" or k == "custom")
+	end
+
+	local function buildAutoBoardPositionKey(session)
+		local ucis = session and session.ucis
+		local count = (typeof(ucis) == "table") and #ucis or 0
+		local lastUci = (count > 0 and tostring(ucis[count])) or "-"
+		local prevUci = (count > 1 and tostring(ucis[count - 1])) or "-"
+		return tostring(session) .. "|" .. tostring(session and session.startFen or "")
+			.. "|" .. tostring(count) .. "|" .. prevUci .. "|" .. lastUci
+	end
+
+	invalidateAutoMove = function()
+		AutoMoveState.generation += 1
+		AutoMoveState.pendingPosKey = nil
+	end
+
+	Runtime.invalidateAutoMove = invalidateAutoMove
+	Runtime.onAutoMoveToggled = function(enabled)
+		if not enabled then
+			invalidateAutoMove()
+		end
+	end
+
+	local function getGuiInsetNow()
+		local ok, inset = pcall(function()
+			return GuiService:GetGuiInset()
+		end)
+		if ok and typeof(inset) == "Vector2" then
+			return inset
+		end
+		return Vector2.new(0, 0)
+	end
+
+	-- Center of a GuiObject in "input space" (the space InputObject.Position and
+	-- PlayerGui:GetGuiObjectsAtPosition use). The click that is really sent is
+	-- derived from this by ClickCal.toSend using values measured on this device.
+	local function guiObjectInputTarget(obj)
+		local inset = getGuiInsetNow()
+		local raw = obj.AbsolutePosition + obj.AbsoluteSize * 0.5
+		local ownerGui = obj:FindFirstAncestorWhichIsA("ScreenGui")
+		local ignoresInset = false
+		if ownerGui then
+			ignoresInset = ownerGui.IgnoreGuiInset
+			local okInsets, screenInsets = pcall(function()
+				return ownerGui.ScreenInsets
+			end)
+			if okInsets and screenInsets == Enum.ScreenInsets.None then
+				ignoresInset = true
+			end
+		end
+		-- A GUI that ignores the top-bar inset reports full-screen coordinates;
+		-- input space is measured below the top bar, so shift it back.
+		local candidates = ignoresInset and { raw - inset, raw } or { raw, raw - inset }
+
+		local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if playerGui then
+			for _, cand in ipairs(candidates) do
+				local okHit, hits = pcall(function()
+					return playerGui:GetGuiObjectsAtPosition(cand.X, cand.Y)
+				end)
+				if okHit and typeof(hits) == "table" then
+					for _, h in ipairs(hits) do
+						if h == obj or h:IsDescendantOf(obj) then
+							return Vector2.new(math.round(cand.X), math.round(cand.Y))
+						end
+					end
+				end
+			end
+		end
+		return Vector2.new(math.round(candidates[1].X), math.round(candidates[1].Y))
+	end
+
+	-- Returns the target in input space. Second return value true = 3D point
+	-- already in full-screen space.
+	local function resolveAutoMoveClickPoint(which, alg, flipped)
+		local inset = getGuiInsetNow()
+
+		-- 2D boards: aim at the center of the game's own board square.
+		local tile = alg and findSquareObject(alg) or nil
+		if typeof(tile) == "Instance" and tile:IsA("GuiObject")
+			and tile.AbsoluteSize.X > 2 and tile.AbsoluteSize.Y > 2 then
+			return guiObjectInputTarget(tile)
+		end
+
+		-- No square object found: use the rectangle the overlay itself is drawn
+		-- from (full-screen space) and convert it to input space.
+		if alg then
+			local sqPos, sqSize = getSquareScreenRect(alg, flipped)
+			if sqPos and sqSize and sqSize.X > 2 and sqSize.Y > 2 then
+				local center = sqPos + sqSize * 0.5 + getOverlayOrigin() - inset
+				return Vector2.new(math.round(center.X), math.round(center.Y))
+			end
+		end
+
+		-- 3D board: project the square's center (full-screen coordinates).
+		local squareObject = alg and findSquareObject(alg) or nil
+		local camera = workspace.CurrentCamera
+		if squareObject and squareObject:IsA("BasePart") and camera then
+			local centerWorld = squareObject.Position + squareObject.CFrame.UpVector * (squareObject.Size.Y * 0.5)
+			local projected, onScreen = camera:WorldToViewportPoint(centerWorld)
+			if onScreen and projected.Z > 0 then
+				return Vector2.new(math.round(projected.X), math.round(projected.Y)), true
+			end
+		end
+		return nil
+	end
+
+	-- Roblox's own input injector. Takes full-screen coordinates.
+	local function getVIM()
+		if AutoMoveState.vim == nil then
+			local ok, vim = pcall(function()
+				return game:GetService("VirtualInputManager")
+			end)
+			AutoMoveState.vim = (ok and vim) or false
+		end
+		return AutoMoveState.vim or nil
+	end
+
+	-- Touch-only tap through Roblox's VirtualInputManager. No mouse movement or
+	-- mouse clicks are ever sent.
+	local function sendAutoMoveClick(point)
+		if typeof(point) ~= "Vector2" then
+			return false, "Invalid square click position"
+		end
+		local vim = getVIM()
+		if not vim then
+			return false, "VirtualInputManager is unavailable; cannot send a touch"
+		end
+		AutoMoveState.touchSeq = (AutoMoveState.touchSeq or 9000) + 1
+		local touchId = AutoMoveState.touchSeq
+		local x, y = point.X, point.Y
+		local ok, err = pcall(function()
+			vim:SendTouchEvent(touchId, 0, x, y)
+			task.wait(0.03)
+			vim:SendTouchEvent(touchId, 1, x, y)
+			task.wait(0.03)
+			vim:SendTouchEvent(touchId, 2, x, y)
+		end)
+		if not ok then
+			pcall(function()
+				vim:SendTouchEvent(touchId, 2, x, y)
+			end)
+			return false, "Touch event failed: " .. tostring(err)
+		end
+		return true, nil
+	end
+
+	-- Click calibration -------------------------------------------------------
+	-- The point we hand to the click system lands somewhere slightly different
+	-- (top bar / safe area / scaling depending on device and orientation). Rather
+	-- than guess, send two harmless test clicks onto an invisible shield, read
+	-- where Roblox says they landed (InputObject.Position), and fit
+	--     landed = scale * sent + shift
+	-- per axis. Real taps then use sent = (target - shift) / scale.
+	local ClickCal = {}
+
+	function ClickCal.measureLanding(point)
+		local sink = Instance.new("ScreenGui")
+		sink.Name = "ClickCalibrationSink"
+		sink.ResetOnSpawn = false
+		sink.IgnoreGuiInset = true
+		sink.DisplayOrder = 1000000
+		pcall(function()
+			sink.ScreenInsets = Enum.ScreenInsets.None
+		end)
+		local blocker = Instance.new("TextButton")
+		blocker.Text = ""
+		blocker.AutoButtonColor = false
+		blocker.BackgroundTransparency = 1
+		blocker.BorderSizePixel = 0
+		blocker.Size = UDim2.fromScale(1, 1)
+		blocker.Active = true
+		blocker.ZIndex = 100
+		blocker.Parent = sink
+		local parent = BoardOverlayGui.Parent
+		if not parent and LocalPlayer then
+			parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		end
+		sink.Parent = parent
+
+		local landed = nil
+		local conn = UserInputService.InputBegan:Connect(function(input)
+			if landed == nil and (input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch) then
+				landed = Vector2.new(input.Position.X, input.Position.Y)
+			end
+		end)
+
+		RunService.RenderStepped:Wait()
+		sendAutoMoveClick(point)
+		local untilAt = os.clock() + 0.5
+		while landed == nil and os.clock() < untilAt do
+			task.wait(0.03)
+		end
+		conn:Disconnect()
+		sink:Destroy()
+		return landed
+	end
+
+	function ClickCal.getKey()
+		local vp = UIHelpers.getViewportSize()
+		local gs = BoardOverlayGui.AbsoluteSize
+		return string.format("%d:%d:%d:%d", math.round(vp.X), math.round(vp.Y), math.round(gs.X), math.round(gs.Y))
+	end
+
+	local function fitAxis(pa, pb, la, lb)
+		local scale = 1
+		if math.abs(pb - pa) > 20 then
+			local s2 = (lb - la) / (pb - pa)
+			if s2 > 0.5 and s2 < 2 then
+				scale = s2
+			end
+		end
+		return scale, la - scale * pa
+	end
+
+	function ClickCal.ensureMap()
+		local key = ClickCal.getKey()
+		if AutoMoveState.clickMapKey == key and AutoMoveState.clickMap then
+			return AutoMoveState.clickMap
+		end
+		local tries = AutoMoveState.clickMapTries or {}
+		AutoMoveState.clickMapTries = tries
+		if (tries[key] or 0) >= 3 then
+			return nil
+		end
+		tries[key] = (tries[key] or 0) + 1
+
+		local vp = UIHelpers.getViewportSize()
+		local p0 = Vector2.new(math.round(vp.X * 0.38), math.round(vp.Y * 0.30))
+		local p1 = Vector2.new(math.round(vp.X * 0.62), math.round(vp.Y * 0.50))
+		local ok, l0, l1 = pcall(function()
+			local a1 = ClickCal.measureLanding(p0)
+			local b1 = a1 and ClickCal.measureLanding(p1)
+			return a1, b1
+		end)
+		if not ok or not l0 or not l1 then
+			return nil
+		end
+		local ax, bx = fitAxis(p0.X, p1.X, l0.X, l1.X)
+		local ay, by = fitAxis(p0.Y, p1.Y, l0.Y, l1.Y)
+		local map = { ax = ax, bx = bx, ay = ay, by = by }
+		AutoMoveState.clickMap = map
+		AutoMoveState.clickMapKey = key
+		return map
+	end
+
+	-- Convert a target in input space into the point to hand to the click system.
+	function ClickCal.toSend(target, map)
+		if typeof(target) ~= "Vector2" then
+			return target
+		end
+		if map then
+			return Vector2.new(
+				math.round((target.X - map.bx) / map.ax),
+				math.round((target.Y - map.by) / map.ay)
+			)
+		end
+		-- Calibration unavailable: standard behavior is that a click sent at P
+		-- lands at P - topBarInset in input space.
+		local inset = getGuiInsetNow()
+		return Vector2.new(math.round(target.X + inset.X), math.round(target.Y + inset.Y))
+	end
+
+	-- Coordinate-free activation ----------------------------------------------
+	-- Triggers the board square's own click handlers directly (same handlers a
+	-- real click would run), so no screen coordinates are involved at all.
+	local function liveConnections(signal)
+		if typeof(getconnections) ~= "function" then
+			return nil
+		end
+		local ok, conns = pcall(getconnections, signal)
+		if not ok or typeof(conns) ~= "table" then
+			return nil
+		end
+		local live = {}
+		for _, c in ipairs(conns) do
+			local enabled = true
+			pcall(function()
+				if c.Enabled == false then
+					enabled = false
+				end
+			end)
+			if enabled then
+				table.insert(live, c)
+			end
+		end
+		return live
+	end
+
+	local function fireConn(conn, ...)
+		local args = table.pack(...)
+		local ok = pcall(function()
+			conn:Fire(table.unpack(args, 1, args.n))
+		end)
+		if ok then
+			return true
+		end
+		return pcall(function()
+			local f = conn.Function
+			if typeof(f) ~= "function" then
+				error("no function")
+			end
+			f(table.unpack(args, 1, args.n))
+		end)
+	end
+
+	local function makeFakeInput(state, pos)
+		return {
+			UserInputType = Enum.UserInputType.MouseButton1,
+			UserInputState = state,
+			Position = Vector3.new(pos.X, pos.Y, 0),
+			Delta = Vector3.new(0, 0, 0),
+			KeyCode = Enum.KeyCode.Unknown,
+		}
+	end
+
+	-- Fires every live connection of a signal; returns how many ran.
+	local function fireSignalOnce(signal, ...)
+		local live = liveConnections(signal)
+		if live ~= nil then
+			local fired = 0
+			for _, c in ipairs(live) do
+				if fireConn(c, ...) then
+					fired += 1
+				end
+			end
+			return fired
+		end
+		if typeof(firesignal) == "function" then
+			local ok = pcall(firesignal, signal, ...)
+			return ok and 1 or 0
+		end
+		return 0
+	end
+
+	local function getSignal(inst, name)
+		local ok, sig = pcall(function()
+			return inst[name]
+		end)
+		if ok and typeof(sig) == "RBXScriptSignal" then
+			return sig
+		end
+		return nil
+	end
+
+	-- The GUI objects a real click at `pos` would reach, topmost first, limited
+	-- to the square itself, its children and its ancestors.
+	local function objectsAtTarget(obj, pos)
+		local stack = {}
+		local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if playerGui then
+			local ok, hits = pcall(function()
+				return playerGui:GetGuiObjectsAtPosition(pos.X, pos.Y)
+			end)
+			if ok and typeof(hits) == "table" then
+				local ownerGui = obj:FindFirstAncestorWhichIsA("ScreenGui")
+				for _, h in ipairs(hits) do
+					-- Anything of the game's own UI at that spot (including a transparent
+					-- hit-area button laid over the board), not only the square itself.
+					if h == obj or h:IsDescendantOf(obj) or obj:IsDescendantOf(h)
+						or (ownerGui and h:IsDescendantOf(ownerGui)) then
+						table.insert(stack, h)
+					end
+				end
+			end
+		end
+		if #stack == 0 then
+			local node = obj
+			for _ = 1, 6 do
+				if not node or not node:IsA("GuiObject") then
+					break
+				end
+				table.insert(stack, node)
+				node = node.Parent
+			end
+		end
+		return stack
+	end
+
+	local function activateBySignal(obj, pos)
+		local hasGC = typeof(getconnections) == "function"
+		local hasFS = typeof(firesignal) == "function"
+		if not hasGC and not hasFS then
+			return false, "no signal API"
+		end
+		local stack = objectsAtTarget(obj, pos)
+
+		-- 1) button events
+		for _, h in ipairs(stack) do
+			if h:IsA("GuiButton") then
+				if hasGC then
+					for _, name in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+						local sig = getSignal(h, name)
+						local live = sig and liveConnections(sig)
+						if live and #live > 0 then
+							local n = 0
+							if name == "Activated" then
+								n = fireSignalOnce(sig, makeFakeInput(Enum.UserInputState.End, pos), 1)
+							elseif name == "MouseButton1Click" then
+								n = fireSignalOnce(sig)
+							else
+								n = fireSignalOnce(sig, pos.X, pos.Y)
+								local up = getSignal(h, "MouseButton1Up")
+								if up then
+									fireSignalOnce(up, pos.X, pos.Y)
+								end
+							end
+							if n > 0 then
+								return true, name
+							end
+						end
+					end
+				elseif hasFS then
+					local sig = getSignal(h, "Activated")
+					if sig and pcall(firesignal, sig, makeFakeInput(Enum.UserInputState.End, pos), 1) then
+						return true, "Activated"
+					end
+				end
+			end
+		end
+
+		-- 2) raw input events
+		if hasGC then
+			local firedAny = false
+			for _, h in ipairs(stack) do
+				local sig = getSignal(h, "InputBegan")
+				if sig and fireSignalOnce(sig, makeFakeInput(Enum.UserInputState.Begin, pos), false) > 0 then
+					firedAny = true
+				end
+			end
+			if firedAny then
+				task.wait(0.03)
+				for _, h in ipairs(stack) do
+					local sig = getSignal(h, "InputEnded")
+					if sig then
+						fireSignalOnce(sig, makeFakeInput(Enum.UserInputState.End, pos), false)
+					end
+				end
+				return true, "InputBegan"
+			end
+		end
+		return false, "no live handler"
+	end
+
+	-- Touch through the game's own input listeners ------------------------------
+	-- Fires the game's UserInputService listeners with a synthetic touch at the
+	-- square's position. No cursor, no real input event, no coordinates sent to
+	-- the engine. Only listeners belonging to the game are fired.
+	local NON_GAME_SCRIPT_HINTS = {
+		"playermodule", "controlmodule", "cameramodule", "basecamera", "vehiclecamera",
+		"touchthumbstick", "touchjump", "chat", "corescript", "robloxgui", "corepackages",
+	}
+
+	local function connectionOwnerName(conn)
+		local fn = nil
+		pcall(function()
+			fn = conn.Function
+		end)
+		if typeof(fn) ~= "function" then
+			return "?"
+		end
+		if typeof(isexecutorclosure) == "function" then
+			local okx, isExec = pcall(isexecutorclosure, fn)
+			if okx and isExec then
+				return "<executor>"
+			end
+		end
+		local name = nil
+		pcall(function()
+			local env = getfenv(fn)
+			local scr = env and env.script
+			if typeof(scr) == "Instance" then
+				name = scr:GetFullName()
+			end
+		end)
+		if not name and typeof(debug) == "table" and typeof(debug.info) == "function" then
+			pcall(function()
+				local src = debug.info(fn, "s")
+				if typeof(src) == "string" then
+					name = src
+				end
+			end)
+		end
+		return name or "?"
+	end
+
+	local function gameConnections(signal)
+		local live = liveConnections(signal)
+		if not live then
+			return {}, {}
+		end
+		local named, others = {}, {}
+		for _, c in ipairs(live) do
+			local owner = connectionOwnerName(c)
+			local lowered = owner:lower()
+			if owner ~= "<executor>" then
+				if lowered:find("chess", 1, true) then
+					table.insert(named, c)
+				else
+					local excluded = false
+					for _, hint in ipairs(NON_GAME_SCRIPT_HINTS) do
+						if lowered:find(hint, 1, true) then
+							excluded = true
+							break
+						end
+					end
+					if not excluded then
+						table.insert(others, c)
+					end
+				end
+			end
+		end
+		return named, others
+	end
+
+	local function pickGameConnections(signal)
+		local named, others = gameConnections(signal)
+		if #named > 0 then
+			return named
+		end
+		return others
+	end
+
+	local function fireConnList(list, ...)
+		local fired = 0
+		for _, c in ipairs(list) do
+			if fireConn(c, ...) then
+				fired += 1
+			end
+		end
+		return fired
+	end
+
+	-- One synthetic touch tap at `pos` (input space). Returns true if at least one
+	-- game listener ran.
+	local function fireGameTap(pos)
+		if typeof(getconnections) ~= "function" then
+			return false, "getconnections unavailable"
+		end
+		local began = pickGameConnections(UserInputService.InputBegan)
+		local ended = pickGameConnections(UserInputService.InputEnded)
+		local changed = pickGameConnections(UserInputService.InputChanged)
+		local function touchInput(state)
+			local obj = makeFakeInput(state, pos)
+			obj.UserInputType = Enum.UserInputType.Touch
+			return obj
+		end
+		if #began > 0 then
+			local n = fireConnList(began, touchInput(Enum.UserInputState.Begin), false)
+			task.wait(0.03)
+			if #changed > 0 then
+				fireConnList(changed, touchInput(Enum.UserInputState.Change), false)
+				task.wait(0.02)
+			end
+			fireConnList(ended, touchInput(Enum.UserInputState.End), false)
+			return n > 0, "InputBegan"
+		end
+		-- Touch-specific listeners
+		local started = pickGameConnections(UserInputService.TouchStarted)
+		if #started > 0 then
+			local n = fireConnList(started, touchInput(Enum.UserInputState.Begin), false)
+			task.wait(0.03)
+			fireConnList(pickGameConnections(UserInputService.TouchEnded), touchInput(Enum.UserInputState.End), false)
+			return n > 0, "TouchStarted"
+		end
+		local tap = pickGameConnections(UserInputService.TouchTap)
+		if #tap > 0 then
+			local n = fireConnList(tap, { Vector2.new(pos.X, pos.Y) }, false)
+			return n > 0, "TouchTap"
+		end
+		return false, "no game input listener"
+	end
+
+	-- Click a GUI object: its own handlers first, real clicks as the fallback.
+	local function activateGuiObject(obj)
+		local pos = guiObjectInputTarget(obj)
+		if not AutoMoveState.signalFailed then
+			local ok = activateBySignal(obj, pos)
+			if ok then
+				return true, nil
+			end
+		end
+		if not AutoMoveState.inputSignalFailed then
+			local okTap = fireGameTap(pos)
+			if okTap then
+				return true, nil
+			end
+		end
+		local map = ClickCal.ensureMap()
+		return sendAutoMoveClick(ClickCal.toSend(pos, map))
+	end
+
+	local function isAutoMoveTicketValid(session, posKey, solution, ticket)
+		if Runtime.IsDestroyed or not Config.autoMove or ticket ~= AutoMoveState.generation then
+			return false
+		end
+		if App == nil or App.session ~= session or not isActiveMatchSession(session) then
+			return false
+		end
+		local okTurn, myTurn = pcall(function()
+			return session:isMyTurn()
+		end)
+		if not okTurn or not myTurn then
+			return false
+		end
+		if buildPositionKey(session) ~= posKey then
+			return false
+		end
+		return Worker.lastSolvedPosKey == posKey and Worker.cachedSolution == solution
+			and solution ~= nil and not solution.gameOver
+	end
+
+	local function promotionButtonMatches(button, promoLetter)
+		if not button or not button:IsA("GuiButton") or not isGuiRenderable(button)
+			or button.AbsoluteSize.X < 10 or button.AbsoluteSize.Y < 10 then
+			return false, false
+		end
+		local promoNames = { q = "queen", r = "rook", b = "bishop", n = "knight" }
+		local wantedName = promoNames[promoLetter]
+		if not wantedName then
+			return false, false
+		end
+		local labels = { button.Name:lower() }
+		if button:IsA("TextButton") then
+			table.insert(labels, button.Text:lower())
+		end
+		for _, desc in ipairs(button:GetDescendants()) do
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				table.insert(labels, desc.Text:lower())
+			end
+		end
+		local match = false
+		for _, label in ipairs(labels) do
+			local compact = label:gsub("[^%w]", "")
+			if label:find(wantedName, 1, true) or compact == promoLetter then
+				match = true
+				break
+			end
+		end
+		if not match then
+			return false, false
+		end
+
+		local hasPromotionContext = false
+		local ancestor = button
+		for _ = 1, 5 do
+			if not ancestor or not ancestor.Parent then break end
+			local ancestorName = tostring(ancestor.Name):lower()
+			if ancestorName:find("promot", 1, true) then
+				hasPromotionContext = true
+				break
+			end
+			ancestor = ancestor.Parent
+		end
+		if not hasPromotionContext and button.Parent then
+			local foundOptions = 0
+			for _, sibling in ipairs(button.Parent:GetDescendants()) do
+				if sibling:IsA("GuiButton") and sibling.Visible then
+					local siblingText = tostring(sibling.Name):lower()
+					if sibling:IsA("TextButton") then siblingText ..= " " .. sibling.Text:lower() end
+					for _, d in ipairs(sibling:GetDescendants()) do
+						if d:IsA("TextLabel") then siblingText ..= " " .. d.Text:lower() end
+					end
+					if siblingText:find("queen", 1, true) or siblingText:find("rook", 1, true)
+						or siblingText:find("bishop", 1, true) or siblingText:find("knight", 1, true) then
+						foundOptions += 1
+					end
+				end
+			end
+			hasPromotionContext = foundOptions >= 3
+		end
+		return hasPromotionContext, match
+	end
+
+	local function selectPromotionPiece(promoLetter, session, posKey, solution, ticket)
+		local roots = {}
+		local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if playerGui then table.insert(roots, playerGui) end
+		if CoreGui then table.insert(roots, CoreGui) end
+		if typeof(gethui) == "function" then
+			local okHui, hui = pcall(gethui)
+			if okHui and typeof(hui) == "Instance" then table.insert(roots, hui) end
+		end
+
+		local untilAt = os.clock() + 1.0
+		while os.clock() < untilAt do
+			if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+				return false, "Move became stale during promotion"
+			end
+			for _, root in ipairs(roots) do
+				for _, desc in ipairs(root:GetDescendants()) do
+					if desc:IsA("GuiButton") and not desc:IsDescendantOf(BoardOverlayGui) and not desc:IsDescendantOf(ScreenGui) then
+						local inBoard = false
+						local boardContainer = findBoardContainer()
+						if boardContainer and desc:IsDescendantOf(boardContainer) then inBoard = true end
+						if not inBoard then
+							local context, matches = promotionButtonMatches(desc, promoLetter)
+							if context and matches then
+								local okClick, clickErr = activateGuiObject(desc)
+								return okClick, clickErr
+							end
+						end
+					end
+				end
+			end
+			task.wait(0.05)
+		end
+		-- Many Rochess boards auto-queen when no chooser is presented. Leave that
+		-- native default intact; never guess a screen coordinate for a promotion UI.
+		if promoLetter == "q" then
+			return true, nil
+		end
+		return false, "Promotion chooser was not found for " .. tostring(promoLetter)
+	end
+
+	local function waitForMoveApplied(session, timeout)
+		local untilAt = os.clock() + timeout
+		while os.clock() < untilAt do
+			if Runtime.IsDestroyed then
+				return false
+			end
+			if buildAutoBoardPositionKey(session) ~= AutoMoveState.lastAttemptedBoardKey then
+				return true
+			end
+			-- Turn handed to the opponent also means the move was accepted.
+			local okTurn, myTurn = pcall(function()
+				return session:isMyTurn()
+			end)
+			if okTurn and myTurn == false then
+				return true
+			end
+			task.wait(0.05)
+		end
+		return false
+	end
+
+	local function finishPromotion(session, posKey, solution, ticket)
+		task.wait(0.10)
+		if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+			-- Some boards auto-promote immediately (usually to a queen) and
+			-- update the UCI position before showing any chooser. A changed
+			-- board key means the destination click was accepted, not stale.
+			if buildAutoBoardPositionKey(session) ~= AutoMoveState.lastAttemptedBoardKey then
+				return true, nil
+			end
+			return false, "Move became stale before promotion selection"
+		end
+		local promoOk, promoErr = selectPromotionPiece(solution.promo:lower(), session, posKey, solution, ticket)
+		if not promoOk then
+			return false, promoErr
+		end
+		return true, nil
+	end
+
+	local function executeAutoMove(session, posKey, solution, ticket)
+		if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+			return false, "Move is no longer current"
+		end
+		-- Refresh the same orientation detector used by the indicator renderer
+		-- immediately before resolving coordinates, so a fast board flip cannot
+		-- leave a queued move targeting the previous orientation.
+		local freshFlipped = detectBoardFlipped(session, true)
+		if freshFlipped ~= Vis.activeBoardFlipped then
+			Vis.cachedBoardFlipped = freshFlipped
+			Vis.activeBoardFlipped = freshFlipped
+			Vis.lastFlipCheckAt = os.clock()
+			Vis.lastGeomSig = ""
+			applyCurrentSolutionVisuals(true)
+		end
+		if Config.moveHelper then
+			applyCurrentSolutionVisuals(true)
+		end
+		RunService.RenderStepped:Wait()
+		if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+			return false, "Move became stale before source click"
+		end
+
+		-- Mark the board position as attempted immediately before the first
+		-- action so an interrupted two-step sequence can never be replayed blindly.
+		AutoMoveState.lastAttemptedBoardKey = buildAutoBoardPositionKey(session)
+
+		-- Method 1: trigger the squares' own click handlers (no coordinates).
+		if not AutoMoveState.signalFailed then
+			local fromObj = findSquareObject(solution.fromAlg)
+			local toObj = findSquareObject(solution.toAlg)
+			if typeof(fromObj) == "Instance" and fromObj:IsA("GuiObject")
+				and typeof(toObj) == "Instance" and toObj:IsA("GuiObject") then
+				local okFrom = activateBySignal(fromObj, guiObjectInputTarget(fromObj))
+				if okFrom then
+					task.wait(0.12)
+					if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+						return false, "Move became stale after source activation"
+					end
+					local okTo = activateBySignal(toObj, guiObjectInputTarget(toObj))
+					if okTo then
+						if solution.promo then
+							return finishPromotion(session, posKey, solution, ticket)
+						end
+						if waitForMoveApplied(session, 1.5) then
+							return true, nil
+						end
+					end
+				end
+				-- Handlers were missing or the move was not accepted: use real
+				-- clicks from now on.
+				AutoMoveState.signalFailed = true
+				if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+					return false, "Move became stale after signal attempt"
+				end
+			end
+		end
+
+		-- Method 2: synthetic touch through the game's own input listeners.
+		if not AutoMoveState.inputSignalFailed and typeof(getconnections) == "function" then
+			local fromObj = findSquareObject(solution.fromAlg)
+			local toObj = findSquareObject(solution.toAlg)
+			if typeof(fromObj) == "Instance" and fromObj:IsA("GuiObject")
+				and typeof(toObj) == "Instance" and toObj:IsA("GuiObject") then
+				local okFrom = fireGameTap(guiObjectInputTarget(fromObj))
+				if okFrom then
+					task.wait(0.12)
+					if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+						return false, "Move became stale after source touch"
+					end
+					local okTo = fireGameTap(guiObjectInputTarget(toObj))
+					if okTo then
+						if solution.promo then
+							return finishPromotion(session, posKey, solution, ticket)
+						end
+						if waitForMoveApplied(session, 1.5) then
+							return true, nil
+						end
+					end
+				end
+				AutoMoveState.inputSignalFailed = true
+				if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+					return false, "Move became stale after input attempt"
+				end
+			end
+		end
+
+		-- Method 3: real touch taps. Where a click really lands is measured on this
+		-- device first (cached per screen size) and each tap is corrected by it.
+		local clickMap = ClickCal.ensureMap()
+		if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+			return false, "Move became stale during click calibration"
+		end
+		RunService.RenderStepped:Wait()
+		local fromPoint, fromPhysical = resolveAutoMoveClickPoint("from", solution.fromAlg, Vis.activeBoardFlipped)
+		local toPoint, toPhysical = resolveAutoMoveClickPoint("to", solution.toAlg, Vis.activeBoardFlipped)
+		if not fromPoint or not toPoint then
+			return false, "Unable to resolve source/destination square coordinates"
+		end
+		if not fromPhysical then
+			fromPoint = ClickCal.toSend(fromPoint, clickMap)
+		end
+
+		local fromOk, fromErr = sendAutoMoveClick(fromPoint)
+		if not fromOk then
+			return false, "Source click failed: " .. tostring(fromErr)
+		end
+		task.wait(0.075)
+		if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+			return false, "Move became stale after source click"
+		end
+
+		-- Selection can trigger a board relayout or a flip animation. Refresh the
+		-- orientation and renderer geometry before the destination tap.
+		local destinationFlipped = detectBoardFlipped(session, true)
+		if destinationFlipped ~= Vis.activeBoardFlipped then
+			Vis.cachedBoardFlipped = destinationFlipped
+			Vis.activeBoardFlipped = destinationFlipped
+			Vis.lastFlipCheckAt = os.clock()
+			Vis.lastGeomSig = ""
+		end
+		if Config.moveHelper then
+			applyCurrentSolutionVisuals(true)
+		end
+		RunService.RenderStepped:Wait()
+		if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+			return false, "Move became stale before destination click"
+		end
+		toPoint, toPhysical = resolveAutoMoveClickPoint("to", solution.toAlg, Vis.activeBoardFlipped)
+		if not toPoint then
+			return false, "Destination square is no longer available"
+		end
+		if not toPhysical then
+			toPoint = ClickCal.toSend(toPoint, clickMap)
+		end
+		local toOk, toErr = sendAutoMoveClick(toPoint)
+		if not toOk then
+			return false, "Destination click failed: " .. tostring(toErr)
+		end
+
+		if solution.promo then
+			return finishPromotion(session, posKey, solution, ticket)
+		end
+		if not waitForMoveApplied(session, 2.5) then
+			return false, "The game did not accept the move"
+		end
+		return true, nil
+	end
+
+	local function queueAutoMove(session, posKey, solution)
+		if not Config.autoMove or not solution or solution.gameOver then
+			return
+		end
+		if not isActiveMatchSession(session) or not isAutoMoveTicketValid(session, posKey, solution, AutoMoveState.generation) then
+			return
+		end
+		local boardKey = buildAutoBoardPositionKey(session)
+		if AutoMoveState.lastAttemptedBoardKey == boardKey then
+			return
+		end
+		if AutoMoveState.executing or AutoMoveState.pendingPosKey == posKey then
+			return
+		end
+		if AutoMoveState.pendingPosKey and AutoMoveState.pendingPosKey ~= posKey then
+			invalidateAutoMove()
+		end
+
+		AutoMoveState.generation += 1
+		local ticket = AutoMoveState.generation
+		AutoMoveState.pendingPosKey = posKey
+		local minDelay = normalizeAutoMoveDelay(Config.autoMoveMinDelayMs, 200)
+		local maxDelay = normalizeAutoMoveDelay(Config.autoMoveMaxDelayMs, 600)
+		if minDelay > maxDelay then
+			maxDelay = minDelay
+		end
+		-- The delay is counted from the moment it became our turn, so the move
+		-- always lands between Minimum and Maximum Delay after that (engine
+		-- thinking time included). If the engine is slower than the chosen delay
+		-- the move is played as soon as it is ready.
+		local targetSeconds = math.random(minDelay, maxDelay) / 1000
+		local elapsedSeconds = os.clock() - (AutoMoveState.turnStartedAt or os.clock())
+		local delaySeconds = math.max(0.05, targetSeconds - elapsedSeconds)
+
+		task.delay(delaySeconds, function()
+			if ticket ~= AutoMoveState.generation or AutoMoveState.pendingPosKey ~= posKey then
+				return
+			end
+			AutoMoveState.pendingPosKey = nil
+			if not isAutoMoveTicketValid(session, posKey, solution, ticket) then
+				return
+			end
+			AutoMoveState.executing = true
+			local callOk, okMove, moveErr = pcall(executeAutoMove, session, posKey, solution, ticket)
+			AutoMoveState.executing = false
+			if not callOk then
+				moveErr = okMove
+				okMove = false
+			end
+			if not okMove and not Runtime.IsDestroyed and ticket == AutoMoveState.generation then
+				warn("[TEAM AKI - Rochess] Auto Move stopped: " .. tostring(moveErr))
+			end
+		end)
 	end
 
 	task.spawn(function()
@@ -4159,14 +7162,21 @@ local function initChessEngine()
 				local session = App.session
 
 				if session ~= Worker.lastSessionRef then
+					invalidateAutoMove()
+					AutoMoveState.observedPosKey = nil
 					Worker.lastSessionRef = session
+					Worker.pendingPosKey = nil
 					resetBoardLookupCaches()
 				end
 
 				if not isActiveMatchSession(session) then
+					invalidateAutoMove()
+					AutoMoveState.observedPosKey = nil
 					Worker.activeThinkTicket += 1
+					Worker.engineBusy = false
 					Worker.lastSolvedPosKey = nil
 					Worker.cachedSolution = nil
+					Worker.pendingPosKey = nil
 					clearAllIndicators()
 					Runtime.setFloatingStatus("START", "START", "START", "Join an online match", false)
 					waitInterval = 0.25
@@ -4178,9 +7188,12 @@ local function initChessEngine()
 				end)
 
 				if not okTurn or not myTurn then
+					invalidateAutoMove()
 					Worker.activeThinkTicket += 1
+					Worker.engineBusy = false
 					Worker.lastSolvedPosKey = nil
 					Worker.cachedSolution = nil
+					Worker.pendingPosKey = nil
 					clearAllIndicators()
 					Runtime.setFloatingStatus("WAITING", "WAITING", "WAITING", "Opponent thinking...", false)
 					waitInterval = 0.12
@@ -4194,12 +7207,23 @@ local function initChessEngine()
 				end
 				Vis.activeBoardFlipped = Vis.cachedBoardFlipped
 				local posKey = buildPositionKey(session)
+				if AutoMoveState.observedPosKey ~= posKey then
+					AutoMoveState.observedPosKey = posKey
+					AutoMoveState.turnStartedAt = os.clock()
+					invalidateAutoMove()
+				end
 
 				local wasDisplayedKey = (posKey == Worker.lastSolvedPosKey and Worker.cachedSolution ~= nil)
 				local cached = wasDisplayedKey and Worker.cachedSolution or Worker.solutionCache[posKey]
 				if cached then
 					Worker.lastSolvedPosKey = posKey
 					Worker.cachedSolution = cached
+					if cached.gameOver then
+						clearAllIndicators()
+						Runtime.setFloatingStatus("GAMEOVER:" .. posKey, "ENDED", "GAME OVER", "No legal moves remaining", false)
+						waitInterval = 0.20
+						return
+					end
 					if Config.moveHelper then
 						local style = Config.indicatorStyle
 						local needArrow = (style == "Arrow" or style == "Both") and (not Vis.nativeArrowActive and not Vis.customArrowActive)
@@ -4213,81 +7237,110 @@ local function initChessEngine()
 						and (cached.fromAlg:upper() .. " to " .. cached.toAlg:upper() .. " · Promote " .. cached.promo:upper())
 						or ("Move " .. cached.fromAlg:upper() .. " to " .. cached.toAlg:upper())
 					Runtime.setFloatingStatus("MOVE:" .. posKey .. ":" .. tostring(Config.moveHelper), "YOUR TURN", moveStr, detailStr, Config.moveHelper)
+					queueAutoMove(session, posKey, cached)
 					waitInterval = 0.10
 					return
 				end
 
-				if Worker.engineBusy and (os.clock() - Worker.thinkStartedAt) > 10 then
+				-- A Stockfish request may queue on the server and then search for up to its think time.
+				local busyTimeout = (Config.engineMode == "Stockfish") and (sfSettings().movetime / 1000 + 45) or 10
+				if Worker.engineBusy and (nowClock - Worker.thinkStartedAt) > busyTimeout then
+					Worker.activeThinkTicket += 1
 					Worker.engineBusy = false
+				end
+
+				if posKey ~= Worker.pendingPosKey then
+					Worker.pendingPosKey = posKey
+					Worker.pendingChangedAt = nowClock
 				end
 
 				local retries = Worker.failedKeyRetries[posKey] or 0
 				if not Worker.engineBusy and retries < 3 then
+					if Config.engineMode == "Stockfish" then
+						local settleElapsed = nowClock - Worker.pendingChangedAt
+						if settleElapsed < STOCKFISH_DEBOUNCE_SEC then
+							waitInterval = math.max(0.03, STOCKFISH_DEBOUNCE_SEC - settleElapsed)
+							return
+						end
+					end
+
 					Worker.engineBusy = true
-					Worker.thinkStartedAt = os.clock()
+					Worker.thinkStartedAt = nowClock
 					Worker.activeThinkTicket += 1
 					local myTicket = Worker.activeThinkTicket
 
-					local startFen = session.startFen
-					local ucisCopy = copyUcisSafe(session.ucis)
-					local ratingToUse = Config.botRating
+					local sf = sfSettings()
+					local snap = {
+						engineMode = Config.engineMode,
+						startFen = session.startFen,
+						ucis = copyUcisSafe(session.ucis),
+						botRating = Config.botRating,
+						stockfishDepth = sf.depth,
+						stockfishMovetime = sf.movetime,
+					}
 
-					Runtime.setFloatingStatus("THINKING:" .. posKey, "ANALYZING", "THINKING...", "Calculating best move", true)
+					local thinkSub = (snap.engineMode == "Stockfish")
+						and string.format("Stockfish · D%d · %s", snap.stockfishDepth, formatThinkTime(snap.stockfishMovetime))
+						or "Calculating best move"
+					Runtime.setFloatingStatus("THINKING:" .. posKey, "ANALYZING", "THINKING...", thinkSub, true)
 
-					task.spawn(function()
-						local okThink, rawMove = pcall(function()
-							return VortexBot.think(startFen, ucisCopy, { rating = ratingToUse }, {})
-						end)
-
+					requestMove(snap, myTicket, function(sol, errCode, errMsg, noRetry)
+						if myTicket ~= Worker.activeThinkTicket then
+							return
+						end
 						Worker.engineBusy = false
 
-						if Runtime.IsDestroyed or myTicket ~= Worker.activeThinkTicket then
+						if Runtime.IsDestroyed then
+							return
+						end
+						local curSession = App and App.session
+						if not isActiveMatchSession(curSession) or buildPositionKey(curSession) ~= posKey then
 							return
 						end
 
-						local bestMove = okThink and extractMoveString(rawMove) or nil
-						if typeof(bestMove) == "string" and #bestMove >= 4 then
-							local fromAlg = bestMove:sub(1, 2):lower()
-							local toAlg   = bestMove:sub(3, 4):lower()
-							local promo   = (#bestMove >= 5) and bestMove:sub(5, 5):lower() or nil
+						if sol then
+							if Worker.solutionCacheCount > 64 then
+								table.clear(Worker.solutionCache)
+								Worker.solutionCacheCount = 0
+							end
+							Worker.solutionCache[posKey] = sol
+							Worker.solutionCacheCount += 1
 
-							local okIdx1, fromIdx = pcall(BoardHelper.algToIndex64, fromAlg)
-							local okIdx2, toIdx   = pcall(BoardHelper.algToIndex64, toAlg)
+							Worker.lastSolvedPosKey = posKey
+							Worker.cachedSolution = sol
+							Worker.failedKeyRetries[posKey] = nil
 
-							if okIdx1 and okIdx2 and fromIdx and toIdx then
-								local sol = {
-									fromAlg = fromAlg,
-									toAlg   = toAlg,
-									fromIdx = fromIdx,
-									toIdx   = toIdx,
-									promo   = promo,
-								}
-
-								if Worker.solutionCacheCount > 64 then
-									table.clear(Worker.solutionCache)
-									Worker.solutionCacheCount = 0
-								end
-								Worker.solutionCache[posKey] = sol
-								Worker.solutionCacheCount += 1
-
-								Worker.lastSolvedPosKey = posKey
-								Worker.cachedSolution = sol
-								Worker.failedKeyRetries[posKey] = nil
-
-								applyCurrentSolutionVisuals()
-
-								local moveStr = formatMoveDisplay(sol)
-								local detailStr = promo
-									and (fromAlg:upper() .. " to " .. toAlg:upper() .. " · Promote " .. promo:upper())
-									or ("Move " .. fromAlg:upper() .. " to " .. toAlg:upper())
-
-								Runtime.setFloatingStatus("MOVE:" .. posKey .. ":" .. tostring(Config.moveHelper), "YOUR TURN", moveStr, detailStr, Config.moveHelper)
+							if sol.gameOver then
+								clearAllIndicators()
+								Runtime.setFloatingStatus("GAMEOVER:" .. posKey, "ENDED", "GAME OVER", "No legal moves remaining", false)
 								return
 							end
+
+							applyCurrentSolutionVisuals()
+
+							local moveStr = formatMoveDisplay(sol)
+							local detailStr = sol.promo
+								and (sol.fromAlg:upper() .. " to " .. sol.toAlg:upper() .. " · Promote " .. sol.promo:upper())
+								or ("Move " .. sol.fromAlg:upper() .. " to " .. sol.toAlg:upper())
+
+								Runtime.setFloatingStatus("MOVE:" .. posKey .. ":" .. tostring(Config.moveHelper), "YOUR TURN", moveStr, detailStr, Config.moveHelper)
+								queueAutoMove(session, posKey, sol)
+								return
+						end
+
+						if noRetry then
+							Worker.failedKeyRetries[posKey] = 99
+							Runtime.setFloatingStatus("FAILED:" .. posKey .. ":" .. tostring(errCode), "ERROR", "INVALID INPUT", errMsg or "Request rejected (400)", false)
+							return
 						end
 
 						Worker.failedKeyRetries[posKey] = (Worker.failedKeyRetries[posKey] or 0) + 1
+						if errMsg then
+							Runtime.setFloatingStatus("ERR:" .. posKey .. ":" .. tostring(errCode), "ENGINE ERR", "RETRYING", errMsg, false)
+						end
 					end)
+				elseif retries >= 3 and Worker.lastSolvedPosKey ~= posKey then
+					Runtime.setFloatingStatus("FAILED:" .. posKey, "ERROR", "ENGINE ERROR", "Check network or switch engine", false)
 				end
 			end)
 
@@ -4332,8 +7385,6 @@ end
 GlobalEnv[CLEANUP_KEY] = cleanupAll
 trackConnection(ScreenGui.Destroying:Connect(cleanupAll))
 end
-
-print("[TEAM AKI - Rochess] Loading Rochess...")
 
 local ran, runtimeError = pcall(scriptFunction)
 
